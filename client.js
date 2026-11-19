@@ -717,6 +717,13 @@ window.__ModuleLoader__.load({
 .stm-candidate-cwd{font-size:11px;color:var(--dsw-alias-label-secondary)}
 .stm-icon{position:relative;display:inline-flex;align-items:center;justify-content:center;color:currentColor}
 .stm-icon-badge{position:absolute;top:-1px;right:-2px;width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-state-warn-primary);box-shadow:0 0 0 2px var(--dsw-alias-bg-base)}
+.stm-icon-badge-pending{background:var(--dsw-alias-state-warn-primary)}
+.stm-icon-count{position:absolute;top:-6px;right:-7px;min-width:13px;height:13px;padding:0 3px;border-radius:999px;font-size:9px;font-weight:700;line-height:13px;text-align:center;color:#fff;background:var(--dsw-alias-state-success-primary,#16a34a);box-shadow:0 0 0 2px var(--dsw-alias-bg-base);font-variant-numeric:tabular-nums}
+.stm-icon-count-run{animation:stm-badge-pulse 1.6s ease-in-out infinite}
+@keyframes stm-badge-pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
+.stm-icon-active{color:var(--dsw-alias-label-primary)}
+.stm-icon-running{color:var(--dsw-alias-state-success-primary,#16a34a)}
+.stm-icon-pending{color:var(--dsw-alias-state-warn-primary,#d97706)}
 .stm-empty{font-size:13px;color:var(--dsw-alias-label-secondary);padding:12px 0}
 .stm-hint{font-size:11px;color:var(--dsw-alias-label-secondary)}
 `
@@ -1009,14 +1016,31 @@ window.__ModuleLoader__.load({
     }
 
     /** 侧栏图标。 */
+    /** 侧栏入口图标：实时显示团队状态（运行中 / 待读汇报 / 全部空闲）。 */
     function PanelIcon(props) {
       const size = props && typeof props.size === 'number' ? props.size : 18
+      const active = props && props.active === true
       const snapshot = useStore()
       usePolling()
-      const pending = (snapshot.state?.teams ?? []).reduce((sum, team) => sum + (team.pendingReports ?? 0), 0)
+      const teams = snapshot.state?.teams ?? []
+      const running = teams.reduce((sum, team) => sum + (team.runningCount ?? 0), 0)
+      const pending = teams.reduce((sum, team) => sum + (team.pendingReports ?? 0), 0)
+      const notices = teams.reduce((sum, team) => sum + (team.pendingNotices ?? 0), 0)
+      const state = running > 0
+        ? { kind: 'running', label: `${running} 个角色运行中` }
+        : pending > 0 || notices > 0
+          ? { kind: 'pending', label: `待读 ${pending} · 待通知 ${notices}` }
+          : teams.length > 0
+            ? { kind: 'idle', label: `全部空闲（${teams.length} 个团队）` }
+            : { kind: 'empty', label: '还没有团队' }
+      const tooltip = `项目团队 · ${state.label}`
       return h(
         'span',
-        { className: 'stm-icon', title: t('panelLabel') },
+        {
+          className: `stm-icon stm-icon-${state.kind}${active ? ' stm-icon-active' : ''}`,
+          title: tooltip,
+          'aria-label': tooltip
+        },
         h('svg', { width: size, height: size, viewBox: '0 0 36 36', fill: 'none', 'aria-hidden': 'true' },
           h('path', {
             d: 'M18 13.4v4.2M18.2 17.6H10.3v4.4M17.8 17.6h8.1v4.4',
@@ -1026,7 +1050,11 @@ window.__ModuleLoader__.load({
           h('circle', { cx: 10.3, cy: 25.5, r: 3.1, stroke: 'currentColor', strokeWidth: 2 }),
           h('circle', { cx: 25.9, cy: 25.5, r: 3.1, stroke: 'currentColor', strokeWidth: 2 })
         ),
-        pending > 0 ? h('span', { className: 'stm-icon-badge' }) : null
+        state.kind === 'running'
+          ? h('span', { className: 'stm-icon-count stm-icon-count-run' }, String(running))
+          : state.kind === 'pending'
+            ? h('span', { className: 'stm-icon-badge stm-icon-badge-pending' })
+            : null
       )
     }
 
