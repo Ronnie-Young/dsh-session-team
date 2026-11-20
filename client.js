@@ -94,6 +94,19 @@ window.__ModuleLoader__.load({
       injectedHint: '系统提示（折叠）',
       roleSettings: '角色设置',
       roleSettingsHint: '改名称、角色、优先级、模型与思考强度；也可以设为 Lead 或移出团队。',
+      batchEdit: '批量编辑成员',
+      batchEditHint: '一次改多位成员的名称 / 角色 / 优先级；只有勾选「保存后通知 Lead」才会把变更发出去。',
+      batchSave: '保存全部',
+      batchSaved: '已更新 {n} 位成员',
+      batchNothing: '没有需要保存的改动',
+      notifyLead: '保存后通知 Lead',
+      notifyMode: '变更通知',
+      notifyManual: '手动发送',
+      notifyAuto: '自动发送',
+      sendNotices: '发送变更通知',
+      noticesSent: '已发送 {n} 条变更通知',
+      notifyModeHint: '手动：只有你点「发送变更通知」时才投递给 Lead；自动：Lead 空闲时立即投递。',
+      savedSilently: '已保存（未通知 Lead）',
       memberNameLabel: '名称',
       syncTitle: '同步会话标题',
       nameSaved: '名称已更新',
@@ -279,6 +292,19 @@ window.__ModuleLoader__.load({
       injectedHint: 'System note (collapsed)',
       roleSettings: 'Role settings',
       roleSettingsHint: 'Change name, role, priority, model and reasoning effort; set as Lead or remove from the team.',
+      batchEdit: 'Edit members in bulk',
+      batchEditHint: 'Edit names / roles / priorities for many members at once; nothing is sent to the Lead unless you tick "Notify the Lead".',
+      batchSave: 'Save all',
+      batchSaved: 'Updated {n} members',
+      batchNothing: 'No changes to save',
+      notifyLead: 'Notify the Lead',
+      notifyMode: 'Change notices',
+      notifyManual: 'Manual',
+      notifyAuto: 'Automatic',
+      sendNotices: 'Send change notices',
+      noticesSent: 'Sent {n} change notices',
+      notifyModeHint: 'Manual: delivered only when you press "Send change notices"; Automatic: delivered as soon as the Lead is idle.',
+      savedSilently: 'Saved without notifying the Lead',
       memberNameLabel: 'Name',
       syncTitle: 'Sync session title',
       nameSaved: 'Name updated',
@@ -631,6 +657,13 @@ window.__ModuleLoader__.load({
 .stm-dialog-hint{margin:0;font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-secondary);text-wrap:pretty}
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
+.stm-modal-wide{width:760px}
+.stm-batch-head,.stm-batch-row{display:grid;grid-template-columns:1.4fr 1fr 90px;gap:8px;align-items:center}
+.stm-batch-head{padding:0 4px 6px;font-size:11px;letter-spacing:.03em;text-transform:uppercase;font-weight:600;color:var(--dsw-alias-label-secondary)}
+.stm-batch-body{display:flex;flex-direction:column;gap:6px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;max-height:min(56vh,520px);padding:2px 2px 4px}
+.stm-batch-row{padding:4px 2px;border-radius:9px}
+.stm-batch-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.stm-batch-row .stm-input{height:30px}
 .stm-dialog-error{padding:9px 12px;border-radius:9px;font-size:12.5px;line-height:1.6;color:var(--stm-danger);background:var(--stm-danger-weak,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--stm-danger) 26%,transparent)}
 .stm-dialog-empty{padding:20px;text-align:center;font-size:12.5px;color:var(--dsw-alias-label-secondary);border:1px dashed var(--dsw-alias-border-l2);border-radius:10px}
 .stm-field-block{display:flex;flex-direction:column;gap:5px;font-size:11px;letter-spacing:.03em;text-transform:uppercase;font-weight:600;color:var(--dsw-alias-label-secondary);min-width:0}
@@ -1241,6 +1274,109 @@ window.__ModuleLoader__.load({
           h(Button, { ghost: true, onClick: () => setRows(previous => [...previous, { name: '', role: '', stage: previous.length, lead: false, modelKey: fallbackKey, preset: presetDefault, effort: '' }]) }, t('addRow')),
           h(Button, { primary: true, onClick: submit, disabled: busy || !canCreate || cwd.trim() === '' || rows.length === 0 }, busy ? t('creating') : t('createBtn')),
           state?.models === null ? h('span', { className: 'stm-hint' }, t('noModelCatalog')) : null
+        )
+      )
+    }
+
+    /** 批量编辑：一屏改所有成员的名称/角色/优先级，保存一次，通知可选。 */
+    function BatchEditMembers({ state, onNotice, onClose }) {
+      const team = state?.team
+      const members = team?.members ?? []
+      const [draft, setDraft] = useState(() => members.map(member => ({
+        sessionId: member.sessionId,
+        original: { name: member.name, role: member.role, stage: member.stage },
+        name: member.name,
+        role: member.role,
+        stage: String(member.stage)
+      })))
+      const [notify, setNotify] = useState(false)
+      const [busy, setBusy] = useState(false)
+
+      function patch(sessionId, change) {
+        setDraft(previous => previous.map(row => row.sessionId === sessionId ? { ...row, ...change } : row))
+      }
+
+      const changed = draft.filter(row =>
+        row.name.trim() !== row.original.name
+        || row.role.trim() !== row.original.role
+        || String(row.stage) !== String(row.original.stage))
+
+      function save() {
+        if (busy || changed.length === 0) return
+        setBusy(true)
+        act(withTeam(state, {
+          kind: 'update-members',
+          syncSessionTitle: true,
+          notify,
+          items: changed.map(row => ({
+            sessionId: row.sessionId,
+            name: row.name.trim(),
+            role: row.role.trim(),
+            stage: Number.isFinite(Number(row.stage)) ? Number(row.stage) : row.original.stage
+          }))
+        })).then(result => {
+          setBusy(false)
+          if (result.ok === false) {
+            onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+            return
+          }
+          onNotice(notify
+            ? t('batchSaved', { n: result.updated ?? 0 })
+            : t('savedSilently'))
+          onClose()
+        })
+      }
+
+      return h('div', { className: 'stm-modal-backdrop', onClick: onClose },
+        h('div', { className: 'stm-modal-card stm-modal-wide', onClick: event => event.stopPropagation() },
+          h('div', { className: 'stm-inline', style: { justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '10px' } },
+            h('div', null,
+              h('h2', { className: 'stm-dialog-title' }, t('batchEdit')),
+              h('p', { className: 'stm-dialog-sub' }, t('batchEditHint'))
+            ),
+            h('button', { className: 'stm-icon-btn', onClick: onClose, title: t('cancel') }, h(Icon, { name: 'close' }))
+          ),
+          h('div', { className: 'stm-batch-head' },
+            h('span', null, t('memberNameLabel')),
+            h('span', null, t('roleLabel')),
+            h('span', null, t('stage'))
+          ),
+          h('div', { className: 'stm-batch-body' },
+            draft.map(row => h('div', { className: 'stm-batch-row', key: row.sessionId },
+              h('input', {
+                className: 'stm-input',
+                value: row.name,
+                onChange: event => patch(row.sessionId, { name: event.target.value })
+              }),
+              h('input', {
+                className: 'stm-input',
+                value: row.role,
+                placeholder: t('rolePlaceholder'),
+                onChange: event => patch(row.sessionId, { role: event.target.value })
+              }),
+              h('input', {
+                className: 'stm-input',
+                type: 'number',
+                value: row.stage,
+                onChange: event => patch(row.sessionId, { stage: event.target.value })
+              })
+            ))
+          ),
+          h('div', { className: 'stm-dialog-foot' },
+            h('label', { className: 'stm-lead-toggle' },
+              h('input', {
+                type: 'checkbox',
+                checked: notify,
+                onChange: () => setNotify(!notify)
+              }),
+              t('notifyLead')
+            ),
+            h('div', { className: 'stm-dialog-foot-right' },
+              h('span', { className: 'stm-compose-hint' }, `${changed.length} / ${draft.length}`),
+              h(Button, { ghost: true, onClick: onClose }, t('cancel')),
+              h(Button, { primary: true, onClick: save, disabled: busy || changed.length === 0 }, busy ? '…' : t('batchSave'))
+            )
+          )
         )
       )
     }
@@ -2827,6 +2963,7 @@ window.__ModuleLoader__.load({
       const [selectedId, setSelectedId] = useState('')
       const [sideOpen, setSideOpen] = useState(false)
       const [settingsId, setSettingsId] = useState('')
+      const [batchOpen, setBatchOpen] = useState(false)
       const [sideClosing, setSideClosing] = useState(false)
       const sideTimer = useRef(null)
       const team = state?.team
@@ -2982,7 +3119,30 @@ window.__ModuleLoader__.load({
                       })
                     }
                   },
+                  { label: t('batchEdit'), onClick: () => setBatchOpen(true) },
                   { label: t('addMember'), onClick: () => setAddOpen(true) },
+                  {
+                    label: team.notifyMode === 'auto'
+                      ? `${t('notifyMode')}：${t('notifyAuto')} → ${t('notifyManual')}`
+                      : `${t('notifyMode')}：${t('notifyManual')} → ${t('notifyAuto')}`,
+                    onClick: () => run({ kind: 'set-notify-mode', mode: team.notifyMode === 'auto' ? 'manual' : 'auto' }, t('saveDone'))
+                  },
+                  Number(team.pendingNotices ?? 0) > 0
+                    ? {
+                      label: `${t('sendNotices')}（${team.pendingNotices}）`,
+                      onClick: () => {
+                        setBusy(true)
+                        act(withTeam(state, { kind: 'flush' })).then(result => {
+                          setBusy(false)
+                          if (result.ok === false) {
+                            onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+                            return
+                          }
+                          onNotice(t('noticesSent', { n: result.notices?.delivered ?? 0 }))
+                        })
+                      }
+                    }
+                    : null,
                   {
                     label: t('deleteTeam'),
                     danger: true,
@@ -3049,6 +3209,9 @@ window.__ModuleLoader__.load({
                   onClose: () => setSettingsId('')
                 })
             })(),
+          batchOpen
+            ? h(BatchEditMembers, { state, onNotice, onClose: () => setBatchOpen(false) })
+            : null,
           agentOpen || agentClosing
             ? h('div', {
               className: `stm-modal-backdrop${agentClosing === true ? ' stm-modal-out' : ''}`,

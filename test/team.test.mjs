@@ -978,6 +978,57 @@ test('成员改名会同步会话标题', async () => {
   assert.equal(state.team.members.find(m => m.sessionId === 'session-a').name, '再改一次')
 })
 
+test('批量更新成员：一次保存，且可选择是否通知 Lead', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const before = await h.readLedger().catch(() => ({ notices: [] }))
+
+  const silent = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: {
+      kind: 'update-members',
+      notify: false,
+      items: [
+        { sessionId: 'session-a', name: '后端A', role: '服务端', stage: 3 },
+        { sessionId: 'session-b', name: '测试B', role: '质量', stage: 4 },
+      ],
+    },
+  })
+  assert.equal(silent.ok, true)
+  assert.equal(silent.updated, 2)
+  assert.equal(h.renames.length, 2, '改名会同步会话标题')
+
+  const state1 = await h.callRoute('/session-team/state')
+  assert.equal(state1.team.members.find(m => m.sessionId === 'session-a').name, '后端A')
+  assert.equal(state1.team.pendingNotices, 0, '未勾选通知时不应产生待发送通知')
+
+  const notified = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'update-members', notify: true, items: [{ sessionId: 'session-a', role: '后端' }] },
+  })
+  assert.equal(notified.ok, true)
+  const state2 = await h.callRoute('/session-team/state')
+  assert.equal(state2.team.pendingNotices, 1, '勾选通知时应只产生一条合并通知')
+  assert.equal(state2.team.notifyMode, 'manual', '默认手动发送')
+})
+
+test('通知模式切换与手动发送', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const auto = await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'set-notify-mode', mode: 'auto' } })
+  assert.equal(auto.mode, 'auto')
+  const manual = await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'set-notify-mode', mode: 'manual' } })
+  assert.equal(manual.mode, 'manual')
+
+  await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'update-members', notify: true, items: [{ sessionId: 'session-b', role: '验收改' }] },
+  })
+  h.setStatus('session-lead', { active: true, running: false })
+  const flushed = await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
+  assert.equal(flushed.ok, true)
+  const after = await h.callRoute('/session-team/state')
+  assert.equal(after.team.pendingNotices, 0, '手动发送后应清空待通知')
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {

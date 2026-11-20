@@ -120,6 +120,8 @@ function normalizeTeam(raw, index) {
     cwd: typeof raw.cwd === 'string' ? raw.cwd.trim() : '',
     lead,
     members,
+    // 成员变动通知：manual = 只在用户点「发送变更通知」时投递；auto = Lead 空闲即投递。
+    notifyMode: raw.notifyMode === 'auto' ? 'auto' : 'manual',
     createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : Date.now(),
   }
 }
@@ -879,7 +881,7 @@ export async function apply(ctx, config) {
     })
     if (notices.length > MAX_NOTICES) notices.splice(0, notices.length - MAX_NOTICES)
     scheduleLedgerSave()
-    scheduleNoticeDelivery(team, false)
+    if (team.notifyMode === 'auto') scheduleNoticeDelivery(team, false)
   }
 
   /** 把某个团队未送达的成员变动通知合并成一条发给 Lead。 */
@@ -930,7 +932,7 @@ export async function apply(ctx, config) {
       const team = teams.find(candidate => candidate.lead === agentId)
       if (team === undefined) return
       if (pendingReportsOf(team).length > 0) scheduleDelivery(team, false)
-      if (pendingNoticesOf(team).length > 0) scheduleNoticeDelivery(team, false)
+      if (team.notifyMode === 'auto' && pendingNoticesOf(team).length > 0) scheduleNoticeDelivery(team, false)
     }),
     'session-team: lead idle delivery',
   )
@@ -1863,6 +1865,7 @@ export async function apply(ctx, config) {
           pendingReports: pendingReportsOf(team).length,
           reportTotal: reports.filter(report => report.teamId === team.id).length,
           pendingNotices: pendingNoticesOf(team).length,
+          notifyMode: team.notifyMode,
           notices: notices.filter(notice => notice.teamId === team.id).slice(-10).map(notice => ({
             createdAt: notice.createdAt,
             delivered: notice.delivered,
@@ -1974,6 +1977,44 @@ export async function apply(ctx, config) {
         scheduleTeamsSave()
       }
 
+      /** 应用单个成员改名/改角色，返回变更摘要。 */
+      async function applyMemberUpdate(team, member, patch, options) {
+        const previous = { name: member.name, role: member.role, stage: member.stage }
+        if (typeof patch.name === 'string' && patch.name.trim() !== '') member.name = patch.name.trim()
+        if (typeof patch.role === 'string') member.role = patch.role.trim()
+        if (Number.isFinite(patch.stage)) member.stage = Number(patch.stage)
+        let title = ''
+        const renamed = member.name !== previous.name
+        if (renamed && options.syncTitle === true) {
+          const controller = ctx.get('sessionController')
+          if (controller && typeof controller.rename === 'function') {
+            title = `${team.name} · ${member.name}`
+            try {
+              await controller.rename({ sessionId: member.sessionId, title })
+            } catch { title = '' }
+          }
+        }
+        return {
+          sessionId: member.sessionId,
+          from: previous,
+          to: { name: member.name, role: member.role, stage: member.stage },
+          renamed,
+          title,
+        }
+      }
+
+      /** 把一批成员变更合并成一条通知文本。 */
+      function batchHeadline(changes) {
+        const parts = changes.map(change => {
+          const bits = []
+          if (change.from.name !== change.to.name) bits.push(`名称「${change.from.name}」→「${change.to.name}」`)
+          if (change.from.role !== change.to.role) bits.push(`角色「${change.from.role || '无'}」→「${change.to.role || '无'}」`)
+          if (change.from.stage !== change.to.stage) bits.push(`优先级 ${change.from.stage}→${change.to.stage}`)
+          return `${change.to.name}：${bits.join('，') || '（无变化）'}`
+        })
+        return `批量更新 ${changes.length} 位成员信息：${parts.join('；')}。`
+      }
+
       /** 名单类操作。 */
       async function rosterAction(team, body) {
         const members = team.members.map(member => ({ ...member }))
@@ -2011,25 +2052,40 @@ export async function apply(ctx, config) {
           case 'update-member': {
             const member = find(String(body.sessionId ?? ''))
             if (!member) throw new Error('该会话不在团队里')
-            const previousName = member.name
-            if (typeof body.name === 'string' && body.name.trim() !== '') member.name = body.name.trim()
-            if (typeof body.role === 'string') member.role = body.role.trim()
-            if (Number.isFinite(body.stage)) member.stage = Number(body.stage)
+            const change = await applyMemberUpdate(team, member, body, { syncTitle: body.syncSessionTitle !== false })
             team.members = members
             scheduleTeamsSave()
-            // 成员改名时同步会话标题（插件建的会话统一是「团队名 · 成员名」）。
-            let title = ''
-            if (member.name !== previousName && body.syncSessionTitle !== false) {
-              const controller = ctx.get('sessionController')
-              if (controller && typeof controller.rename === 'function') {
-                title = `${team.name} · ${member.name}`
-                try {
-                  await controller.rename({ sessionId: member.sessionId, title })
-                } catch { title = '' }
-              }
+            if (body.notify !== false) {
+              queueRosterNotice(team, `成员信息更新：${member.name}${member.role === '' ? '' : `（${member.role}）`}。`, [member.sessionId])
             }
-            queueRosterNotice(team, `成员信息更新：${member.name}${member.role === '' ? '' : `（${member.role}）`}。`, [member.sessionId])
-            return { changed: true, name: member.name, previousName, title }
+            return { changed: true, name: member.name, previousName: change.from.name, title: change.title }
+          }
+          case 'update-members': {
+            const items = Array.isArray(body.items) ? body.items : []
+            if (items.length === 0) throw new Error('至少提交一位成员')
+            const changes = []
+            for (const item of items) {
+              const member = find(String(item?.sessionId ?? ''))
+              if (!member) continue
+              changes.push(await applyMemberUpdate(team, member, item, { syncTitle: body.syncSessionTitle !== false }))
+            }
+            team.members = members
+            scheduleTeamsSave()
+            const effective = changes.filter(change =>
+              change.from.name !== change.to.name
+              || change.from.role !== change.to.role
+              || change.from.stage !== change.to.stage)
+            if (effective.length > 0 && body.notify === true) {
+              queueRosterNotice(team, batchHeadline(effective), effective.map(change => change.sessionId))
+            }
+            return { changed: true, updated: effective.length, changes }
+          }
+          case 'set-notify-mode': {
+            const team = targetTeam(body)
+            team.notifyMode = body.mode === 'auto' ? 'auto' : 'manual'
+            scheduleTeamsSave()
+            if (team.notifyMode === 'auto' && pendingNoticesOf(team).length > 0) scheduleNoticeDelivery(team, true)
+            return { changed: true, mode: team.notifyMode }
           }
           case 'remove-member': {
             const sessionId = String(body.sessionId ?? '')
@@ -2291,8 +2347,10 @@ export async function apply(ctx, config) {
           case 'add-member':
           case 'add-members':
           case 'update-member':
+          case 'update-members':
           case 'remove-member':
           case 'set-lead':
+          case 'set-notify-mode':
             return { ok: true, ...(await rosterAction(targetTeam(body), body)) }
           default:
             throw new Error(`未知操作 ${body.kind}`)
