@@ -93,7 +93,10 @@ window.__ModuleLoader__.load({
       copied: '已复制',
       injectedHint: '系统提示（折叠）',
       roleSettings: '角色设置',
-      roleSettingsHint: '改角色、优先级、模型与思考强度；也可以设为 Lead 或移出团队。',
+      roleSettingsHint: '改名称、角色、优先级、模型与思考强度；也可以设为 Lead 或移出团队。',
+      memberNameLabel: '名称',
+      syncTitle: '同步会话标题',
+      nameSaved: '名称已更新',
       setLeadDone: '已设为 Lead',
       removeRoleDone: '已移出团队',
       saveDone: '已保存',
@@ -275,7 +278,10 @@ window.__ModuleLoader__.load({
       copied: 'Copied',
       injectedHint: 'System note (collapsed)',
       roleSettings: 'Role settings',
-      roleSettingsHint: 'Change role, priority, model and reasoning effort; set as Lead or remove from the team.',
+      roleSettingsHint: 'Change name, role, priority, model and reasoning effort; set as Lead or remove from the team.',
+      memberNameLabel: 'Name',
+      syncTitle: 'Sync session title',
+      nameSaved: 'Name updated',
       setLeadDone: 'Set as Lead',
       removeRoleDone: 'Removed from the team',
       saveDone: 'Saved',
@@ -1248,6 +1254,8 @@ window.__ModuleLoader__.load({
       const initialKey = current
         ? `${current.provider}\u0001${current.model}`
         : fallback ? `${fallback.provider}\u0001${fallback.model}` : ''
+      const [name, setName] = useState(member.name)
+      const [syncTitle, setSyncTitle] = useState(true)
       const [role, setRole] = useState(member.role)
       const [stage, setStage] = useState(String(member.stage))
       const [modelKey, setModelKey] = useState(initialKey)
@@ -1261,12 +1269,15 @@ window.__ModuleLoader__.load({
       const status = statusOf(member)
 
       function save() {
-        const rosterChanged = role !== member.role || String(stage) !== String(member.stage)
+        const nextName = name.trim()
+        const nameChanged = nextName !== '' && nextName !== member.name
+        const rosterChanged = nameChanged || role !== member.role || String(stage) !== String(member.stage)
         const tasks = []
         if (rosterChanged) {
           tasks.push(act(withTeam(state, {
             kind: 'update-member',
             sessionId: member.sessionId,
+            ...(nameChanged ? { name: nextName, syncSessionTitle: syncTitle } : {}),
             role,
             stage: Number.isFinite(Number(stage)) ? Number(stage) : member.stage
           })))
@@ -1292,10 +1303,10 @@ window.__ModuleLoader__.load({
             onNotice(`${t('failed')}: ${failed.error?.message ?? failed.error}`)
             return
           }
-          onNotice(dirtyModel ? t('modelSaved', {
-            name: member.name,
-            label: `${selectedOption.name}${effort ? ` · ${effort}` : ''}`
-          }) : t('saveDone'))
+          const savedName = nameChanged ? nextName : member.name
+          onNotice(dirtyModel
+            ? t('modelSaved', { name: savedName, label: `${selectedOption.name}${effort ? ` · ${effort}` : ''}` })
+            : (nameChanged ? t('nameSaved') : t('saveDone')))
           onClose()
         })
       }
@@ -1325,7 +1336,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'stm-modal-card', onClick: event => event.stopPropagation() },
           h('div', { className: 'stm-inline', style: { justifyContent: 'space-between', alignItems: 'flex-start' } },
             h('div', null,
-              h('h3', { className: 'stm-section-title', style: { margin: 0 } }, `${member.name} · ${t('roleSettings')}`),
+              h('h3', { className: 'stm-section-title', style: { margin: 0 } }, `${name.trim() === '' ? member.name : name.trim()} · ${t('roleSettings')}`),
               h('div', { className: 'stm-hint', style: { marginTop: '4px' } }, t('roleSettingsHint'))
             ),
             h('button', { className: 'stm-icon-btn', onClick: onClose, title: t('cancel') }, h(Icon, { name: 'close' }))
@@ -1336,6 +1347,24 @@ window.__ModuleLoader__.load({
             h('span', { className: 'stm-chip', title: member.sessionId }, member.sessionId)
           ),
           h('div', { className: 'stm-inline', style: { marginTop: '12px', gap: '10px', flexWrap: 'wrap' } },
+            h('label', { className: 'stm-field', style: { flex: '1', minWidth: '220px' } }, t('memberNameLabel'),
+              h('input', {
+                className: 'stm-input',
+                value: name,
+                placeholder: t('memberName'),
+                onChange: event => setName(event.target.value)
+              })
+            ),
+            h('label', { className: 'stm-lead-toggle', style: { alignSelf: 'flex-end', marginBottom: '6px' } },
+              h('input', {
+                type: 'checkbox',
+                checked: syncTitle,
+                onChange: () => setSyncTitle(!syncTitle)
+              }),
+              t('syncTitle')
+            )
+          ),
+          h('div', { className: 'stm-inline', style: { marginTop: '10px', gap: '10px', flexWrap: 'wrap' } },
             h('label', { className: 'stm-field', style: { width: '160px' } }, t('roleLabel'),
               h('input', {
                 className: 'stm-input',

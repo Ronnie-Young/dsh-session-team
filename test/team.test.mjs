@@ -23,6 +23,7 @@ async function harness(configInput, options = {}) {
 
   const selections = new Map()
   const cancels = []
+  const renames = []
   const createdRequests = []
   let createdSessions = 0
   const presetList = [
@@ -63,6 +64,7 @@ async function harness(configInput, options = {}) {
       return { sessionId: `session-new-${createdSessions}` }
     },
     async rename(request) {
+      renames.push(request)
       return { title: request.title, seq: 0 }
     },
     async resolveAgent(sessionId) {
@@ -274,6 +276,7 @@ async function harness(configInput, options = {}) {
     registrations,
     selections,
     cancels,
+    renames,
     workspaces,
     createdRequests,
     prompts,
@@ -948,6 +951,31 @@ test('client.js 里每个 setter 都有对应的 useState/useRef 声明（防止
   )
   const missing = [...used].filter(name => !declared.has(name) && !params.has(name))
   assert.deepEqual(missing, [], `使用了未声明/未传入的 setter：${missing.join(', ')}`)
+})
+
+test('成员改名会同步会话标题', async () => {
+  const h = await harness(TEAM)
+  const result = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'update-member', sessionId: 'session-a', name: '新名字', syncSessionTitle: true },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.name, '新名字')
+  assert.equal(result.previousName, 'backend')
+  assert.equal(result.title, '演示团队 · 新名字')
+  assert.equal(h.renames.length, 1)
+  assert.equal(h.renames[0].title, '演示团队 · 新名字')
+
+  const noSync = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'update-member', sessionId: 'session-a', name: '再改一次', syncSessionTitle: false },
+  })
+  assert.equal(noSync.ok, true)
+  assert.equal(noSync.title, '')
+  assert.equal(h.renames.length, 1, '关闭同步时不应调用 rename')
+
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.members.find(m => m.sessionId === 'session-a').name, '再改一次')
 })
 
 test('未知操作返回错误而不是抛出面板路由', async () => {

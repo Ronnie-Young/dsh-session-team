@@ -2011,13 +2011,25 @@ export async function apply(ctx, config) {
           case 'update-member': {
             const member = find(String(body.sessionId ?? ''))
             if (!member) throw new Error('该会话不在团队里')
+            const previousName = member.name
             if (typeof body.name === 'string' && body.name.trim() !== '') member.name = body.name.trim()
             if (typeof body.role === 'string') member.role = body.role.trim()
             if (Number.isFinite(body.stage)) member.stage = Number(body.stage)
             team.members = members
             scheduleTeamsSave()
+            // 成员改名时同步会话标题（插件建的会话统一是「团队名 · 成员名」）。
+            let title = ''
+            if (member.name !== previousName && body.syncSessionTitle !== false) {
+              const controller = ctx.get('sessionController')
+              if (controller && typeof controller.rename === 'function') {
+                title = `${team.name} · ${member.name}`
+                try {
+                  await controller.rename({ sessionId: member.sessionId, title })
+                } catch { title = '' }
+              }
+            }
             queueRosterNotice(team, `成员信息更新：${member.name}${member.role === '' ? '' : `（${member.role}）`}。`, [member.sessionId])
-            return { changed: true }
+            return { changed: true, name: member.name, previousName, title }
           }
           case 'remove-member': {
             const sessionId = String(body.sessionId ?? '')
