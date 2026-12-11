@@ -207,6 +207,15 @@ window.__ModuleLoader__.load({
       taskRunning: '进行中',
       taskStale: '待恢复',
       taskDone: '已完成',
+      taskAwaiting: '待验收',
+      accept: '通过验收',
+      reject: '打回',
+      rejectReason: '打回原因',
+      rejectPrompt: '打回原因（会发给该成员）：',
+      accepted: '已通过验收',
+      rejected: '已打回',
+      awaitingAcceptance: '待验收',
+      evidence: '证据',
       taskBlocked: '已阻塞',
       recover: '恢复',
       recoverAll: '恢复未完成',
@@ -478,10 +487,11 @@ window.__ModuleLoader__.load({
 .stm-dot-idle{background:var(--stm-idle)}
 .stm-dot-off{background:var(--dsw-alias-border-l2)}
 .stm-dot-done{background:var(--stm-success)}
+.stm-dot-awaiting{background:var(--stm-warn);box-shadow:0 0 0 3px var(--stm-warn-weak)}
 .stm-name{font-size:14px;font-weight:600;display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .stm-chip{font-size:11px;font-weight:400;padding:2px 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);white-space:nowrap}
 .stm-chip-lead{border-color:transparent;background:color-mix(in srgb,var(--dsw-alias-brand-primary) 14%,transparent);color:var(--dsw-alias-brand-primary)}
-.stm-chip-warn{border-color:transparent;background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,transparent);color:var(--dsw-alias-state-warn-primary)}
+.stm-chip-awaiting,.stm-chip-warn{border-color:transparent;background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,transparent);color:var(--dsw-alias-state-warn-primary)}
 .stm-chip-danger{border-color:transparent;background:var(--stm-danger-weak);color:var(--stm-danger)}
 .stm-chip-success{border-color:transparent;background:var(--stm-success-weak);color:var(--stm-success)}
 .stm-chip-info{border-color:transparent;background:var(--stm-brand-weak);color:var(--stm-brand)}
@@ -658,6 +668,8 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-task-evidence{margin-top:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);word-break:break-word}
+.stm-meta-accept{color:var(--dsw-alias-state-warn-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 14%,transparent)}
 .stm-batch-head,.stm-batch-row{display:grid;grid-template-columns:1.4fr 1fr 90px;gap:8px;align-items:center}
 .stm-batch-head{padding:0 4px 6px;font-size:11px;letter-spacing:.03em;text-transform:uppercase;font-weight:600;color:var(--dsw-alias-label-secondary)}
 .stm-batch-body{display:flex;flex-direction:column;gap:6px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;max-height:min(56vh,520px);padding:2px 2px 4px}
@@ -2135,6 +2147,8 @@ window.__ModuleLoader__.load({
     }
 
     function taskStateOf(task) {
+      if (task.state === 'awaiting-acceptance') return { label: t('taskAwaiting'), kind: 'awaiting' }
+      if (task.state === 'accepted') return { label: t('taskDone'), kind: 'done' }
       if (task.state === 'done') return { label: t('taskDone'), kind: 'done' }
       if (task.state === 'blocked') return { label: t('taskBlocked'), kind: 'blocked' }
       if (task.stale === true) return { label: t('taskStale'), kind: 'stale' }
@@ -2148,7 +2162,7 @@ window.__ModuleLoader__.load({
       const [visible, setVisible] = useState(10)
       const [open, setOpen] = useCollapse('tasks', true)
       const all = state?.team?.tasks ?? []
-      const openTasks = all.filter(task => task.state === 'dispatched' || task.state === 'paused')
+      const openTasks = all.filter(task => ['dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'].includes(task.state))
       const list = tab === 'open' ? openTasks : all
       const total = Number(state?.team?.taskTotal ?? all.length)
       const ordered = list.slice().reverse()
@@ -2158,6 +2172,26 @@ window.__ModuleLoader__.load({
         { id: 'open', label: t('tabOpen'), count: Number(state?.team?.openTasks ?? openTasks.length) },
         { id: 'all', label: t('tabAll'), count: total },
       ]
+
+      function accept(task) {
+        setBusy(task.id)
+        act(withTeam(state, { kind: 'accept-task', taskId: task.id })).then(result => {
+          setBusy('')
+          if (result.ok === false) onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+          else onNotice(`${t('done')}: ${t('accepted')}`)
+        })
+      }
+
+      function reject(task) {
+        const reason = typeof window.prompt === 'function' ? window.prompt(t('rejectPrompt'), '') : ''
+        if (typeof reason !== 'string') return
+        setBusy(task.id)
+        act(withTeam(state, { kind: 'reject-task', taskId: task.id, reason: reason.trim() })).then(result => {
+          setBusy('')
+          if (result.ok === false) onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+          else onNotice(`${t('done')}: ${t('rejected')}`)
+        })
+      }
 
       function recover(task) {
         setBusy(task.id)
@@ -2193,11 +2227,25 @@ window.__ModuleLoader__.load({
                   const status = taskStateOf(task)
                   return h('div', { className: 'stm-report', key: task.id },
                     h('div', { className: 'stm-report-head' },
-                      h('span', { className: 'stm-report-subject' }, task.subject),
-                      h('span', { className: `stm-chip${status.kind === 'stale' ? ' stm-chip-warn' : ''}` }, status.label),
+                      h('span', { className: 'stm-report-subject' }, task.summary !== undefined && task.summary !== '' ? task.summary : task.subject),
+                      h('span', { className: `stm-chip${status.kind === 'stale' || status.kind === 'awaiting' ? ' stm-chip-warn' : ''}` }, status.label),
                       h('span', null, task.name),
                       h('span', null, t('taskDispatchedAt', { time: new Date(task.dispatchedAt).toLocaleTimeString('zh-CN', { hour12: false }) })),
-                      task.resumeCount > 0 ? h('span', null, t('taskResumed', { n: task.resumeCount })) : null,
+                      task.resumeCount > 0 ? h('span', null, t('taskResumed', { n: task.resumeCount })) : null
+                    ),
+                    task.evidence !== undefined && task.evidence !== ''
+                      ? h('div', { className: 'stm-task-evidence' }, `${t('evidence')}：${task.evidence}`)
+                      : null,
+                    task.rejectReason !== undefined && task.rejectReason !== ''
+                      ? h('div', { className: 'stm-task-evidence' }, `${t('rejectReason')}：${task.rejectReason}`)
+                      : null,
+                    h('div', { className: 'stm-inline', style: { marginTop: '4px' } },
+                      task.state === 'awaiting-acceptance'
+                        ? h(Button, { primary: true, disabled: busy === task.id, onClick: () => accept(task) }, t('accept'))
+                        : null,
+                      task.state === 'awaiting-acceptance'
+                        ? h(Button, { ghost: true, disabled: busy === task.id, onClick: () => reject(task) }, t('reject'))
+                        : null,
                       task.stale === true
                         ? h(Button, { ghost: true, disabled: busy === task.id, onClick: () => recover(task) }, busy === task.id ? '…' : t('recover'))
                         : null
@@ -3090,6 +3138,9 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stm-topbar-meta' },
                 h('span', { className: 'stm-meta-chip' }, `${t('members')} ${team.members.length}`),
                 h('span', { className: 'stm-meta-chip stm-meta-tasks' }, `${t('openTasks')} ${openTaskCount}`),
+                Number(team.awaitingAcceptance ?? 0) > 0
+                  ? h('span', { className: 'stm-meta-chip stm-meta-accept' }, `${t('awaitingAcceptance')} ${team.awaitingAcceptance}`)
+                  : null,
                 h('span', { className: 'stm-meta-chip stm-meta-reports' }, `${t('pending')} ${unreadCount}`),
                 Number(team.pendingNotices ?? 0) > 0
                   ? h('span', { className: 'stm-meta-chip stm-meta-notices' }, `${t('noticesPending')} ${team.pendingNotices}`)

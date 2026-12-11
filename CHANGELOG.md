@@ -1,5 +1,26 @@
 # Changelog
 
+## 未发布（行为变更，待定版本号）
+
+**汇报契约**
+- `team_report` 改为结构化信封：`taskId / state / summary / evidence` 必填，`changed[] / risks[] / needsDecision / body` 可选；`evidence` 缺失直接拒收；
+- 派活消息带「任务编号」，成员按编号回报，任务与汇报一一对应。
+
+**上下文与打断**
+- `progress` 只更新看板，**不再唤醒 Lead**；只有 `done / blocked / needsDecision` 会投递；
+- 摘要改为信封列表（≤160 字/条、总计 ≤1200 字），超出部分用 `team_collect` 继续读；
+- 唤醒预算：每小时 ≤6 次、最小间隔 60 秒（`maxPushesPerHour` / `minPushIntervalMs`）。
+
+**验收门**
+- `done` 进入 **待验收**（`awaiting-acceptance`），新增 `accept-task` / `reject-task`；打回会把原因发回成员并要求重新带证据汇报；
+- 面板显示「待验收 N」，任务卡片上有「通过验收 / 打回」与证据行。
+
+**信息不丢失**
+- 汇报改为**只追加** `reports.jsonl`，超出内存上限时归档到 `reports-archive.jsonl`（先落盘再淘汰）；
+- `team_collect` 支持 `ids / sinceSeq / taskId`，回取**不截断正文**；修掉旧版 200 条截断、已投递只留 50、取回截 2000 字三处静默丢失。
+
+**测试**：40 条全绿（新增信封校验、progress 静默、验收/打回、按 id 完整回取、唤醒预算）。
+
 ## 未发布
 
 - 成员改名：角色设置里新增「名称」，保存时同步更新会话标题（可关闭同步开关）；

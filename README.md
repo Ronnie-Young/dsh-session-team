@@ -46,7 +46,23 @@ DSH 自带的 `subagent` / Team 任务板是“当前会话的子代理”。这
 1. 侧栏点「项目团队」图标 → **团队列表**；
 2. 「新建项目团队」：填工作目录（绝对路径，输入框带工作区路径下拉提示）、团队名，逐行填成员名 / 角色 / 阶段 / 模型，勾一个 Lead → 创建；插件会新建会话、设模型、把标题改成 `团队名 · 成员名`；
 3. 点进团队 → **团队详情**：成员状态/模型、改角色与模型、设 Lead、成员卡片左下「**＋ 添加角色**」新建智能体角色（=新建 session，可一次加多行、逐行选模型与 Agent 模式）、从已有会话加入、给成员派活、任务与恢复、汇报；
-4. Lead 工具：`team_roster`（看全员状态）、`team_dispatch`（派活）、`team_collect`（读汇报）、`team_models`（列/换模型）、`team_recover`（恢复被中断的任务）；普通成员工具：`team_report`（汇报进度/结果/阻塞）。
+4. Lead 工具：`team_roster`（看全员状态）、`team_dispatch`（派活，返回任务编号）、`team_collect`（读待处理汇报，或按 `ids` 回取完整原文）、`team_models`（列/换模型）、`team_recover`（恢复被中断的任务）；普通成员工具：`team_report`（结构化汇报）。
+
+### 汇报契约（0.2 起）
+
+`team_report` 必填四个字段，缺 `evidence` 直接拒收：
+
+| 字段 | 说明 |
+| --- | --- |
+| `taskId` | 派活消息里的「任务编号」；无来源的发现填 `adhoc` |
+| `state` | `progress`（只更新看板，不进 Lead 上下文）/ `done`（进入待验收）/ `blocked`（需要决定） |
+| `summary` | ≤160 字，一句话结论 |
+| `evidence` | 证据：命令输出、测试结果或 commit |
+
+可选：`changed[]`、`risks[]`、`needsDecision`、`body`（详情只存台账，不推送）。
+
+投递规则：只有 `done` / `blocked` / `needsDecision` 会唤醒 Lead；一次最多 8 条、总计 ≤1200 字，每小时最多 6 次、间隔 ≥60 秒；`progress` 只写台账与看板。
+`done` 不会直接关闭任务，而是进入 **待验收**：面板上「通过验收」才算关闭，「打回」会把原因发回该成员并要求重新带证据汇报。
 
 工具按**调用者所在团队**解析：每支团队的 Lead 只看到本团队，成员的汇报只进本队队列。
 
@@ -56,6 +72,8 @@ DSH 自带的 `subagent` / Team 任务板是“当前会话的子代理”。这
 | --- | --- |
 | `$DSH_HOME/session-team/teams.json` | 团队清单（名字、工作目录、Lead、成员）+ 当前选中的团队 |
 | `$DSH_HOME/session-team/ledger.json` | 派活台账 + 未送达汇报（按 `teamId` 归属） |
+| `$DSH_HOME/session-team/reports.jsonl` | **只追加**的汇报日志：内存淘汰或重启后仍可按 id 完整回取 |
+| `$DSH_HOME/session-team/reports-archive.jsonl` | 超出内存上限的旧汇报归档（先落盘再淘汰） |
 
 旧版的单团队 `roster.json` / Config `members` 会在首次启动时迁移成一支 `team-legacy` 团队。
 

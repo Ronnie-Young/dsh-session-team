@@ -13,7 +13,7 @@
  *
  * @module dsh-session-team
  */
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -48,6 +48,8 @@ const MAX_REPORTS = 200
 /** 台账里保留的派活条数。 */
 const MAX_ASSIGNMENTS = 100
 const MAX_NOTICES = 50
+/** 会进入 Lead 上下文的汇报状态。 */
+const PUSHABLE_STATES = new Set(['done', 'blocked'])
 
 /** 插件配置。 */
 export const Config = Schema.object({
@@ -68,6 +70,11 @@ export const Config = Schema.object({
   maxReportsPerDigest: Schema.number().default(8).description('一次投递最多合并几条汇报。'),
   digestDebounceMs: Schema.number().default(1200).description('汇报到达后合并投递的防抖窗口（毫秒）。'),
   bodyLimit: Schema.number().default(600).description('单条汇报正文在摘要里保留的字符数。'),
+  summaryLimit: Schema.number().default(160).description('汇报 summary 字段的最大字符数。'),
+  digestBudget: Schema.number().default(1200).description('一次投递给 Lead 的摘要总字符上限。'),
+  maxPushesPerHour: Schema.number().default(6).description('每小时最多唤醒 Lead 的次数；0 表示不限。'),
+  minPushIntervalMs: Schema.number().default(60_000).description('两次唤醒 Lead 之间的最小间隔（毫秒）。'),
+  requireEvidence: Schema.boolean().default(true).description('team_report 是否强制填写 evidence（命令/测试结果/commit）。'),
   routePath: Schema.string().default('/session-team').description('面板读取状态的 Host 路由前缀。'),
   tool: Schema.boolean().default(true).description('注册团队工具。'),
   briefOnDispatch: Schema.boolean().default(true).description('首次给成员派活时附带团队身份说明。'),
@@ -153,9 +160,13 @@ export async function apply(ctx, config) {
   let taskSeq = 0
   let noticeSeq = 0
   let ledgerChain = Promise.resolve()
+  let reportChain = Promise.resolve()
+  const reportsFile = join(stateRoot, 'reports.jsonl')
+  const reportsArchiveFile = join(stateRoot, 'reports-archive.jsonl')
   let ledgerTimer = null
   /** 每个团队一个投递防抖定时器。 */
   const deliveryTimers = new Map()
+  const pushLog = new Map()
   const noticeTimers = new Map()
   let delivering = false
   let noticeDelivering = false
@@ -287,6 +298,73 @@ export async function apply(ctx, config) {
       for (const task of assignments) if (task.teamId === '') task.teamId = onlyTeamId
       for (const notice of notices) if (notice.teamId === '') notice.teamId = onlyTeamId
     }
+  }
+
+  /** 追加一条汇报到只追加日志（信息安全网：内存淘汰不影响回取）。 */
+  function appendReportRecord(report) {
+    const line = `${JSON.stringify({
+      id: report.id,
+      seq: report.seq,
+      teamId: report.teamId,
+      sessionId: report.sessionId,
+      name: report.name,
+      taskId: report.taskId,
+      state: report.state,
+      summary: report.summary,
+      evidence: report.evidence,
+      changed: report.changed,
+      risks: report.risks,
+      needsDecision: report.needsDecision,
+      body: report.body,
+      createdAt: report.createdAt,
+    })}\n`
+    reportChain = reportChain
+      .then(async () => {
+        await mkdir(dirname(reportsFile), { recursive: true })
+        await appendFile(reportsFile, line, 'utf8')
+      })
+      .catch(error => {
+        console.error('[dsh-session-team] report append failed:', error)
+      })
+    return reportChain
+  }
+
+  /** 内存里的汇报超过上限时，先把最旧的追加进归档文件，再从内存淘汰。 */
+  function archiveOldReports() {
+    if (reports.length <= MAX_REPORTS) return
+    const overflow = reports.splice(0, reports.length - MAX_REPORTS)
+    const lines = overflow.map(report => JSON.stringify(report)).join('\n')
+    reportChain = reportChain
+      .then(async () => {
+        await mkdir(dirname(reportsArchiveFile), { recursive: true })
+        await appendFile(reportsArchiveFile, `${lines}\n`, 'utf8')
+      })
+      .catch(error => {
+        console.error('[dsh-session-team] report archive failed:', error)
+      })
+    return reportChain
+  }
+
+  /** 按 id 回取一条汇报（内存 → 追加日志 → 归档），保证不丢。 */
+  async function findReportById(id) {
+    const inMemory = reports.find(report => report.id === id)
+    if (inMemory !== undefined) return inMemory
+    for (const file of [reportsFile, reportsArchiveFile]) {
+      let text
+      try {
+        text = await readFile(file, 'utf8')
+      } catch {
+        continue
+      }
+      for (const line of text.split('\n')) {
+        if (line.trim() === '' || line.includes(id) === false) continue
+        try {
+          const record = JSON.parse(line)
+          if (record.id === id) return record
+        } catch { /* 跳过坏行 */ }
+      }
+    }
+    return null
   }
 
   /** 串行、原子地写台账。 */
@@ -786,43 +864,78 @@ export async function apply(ctx, config) {
 
   // ---- 汇报 ----
 
-  const pendingReportsOf = team => reports.filter(report => !report.delivered && report.teamId === team.id)
+  const isPushableReport = report => report.pushable === true
+    || PUSHABLE_STATES.has(report.state)
+    || report.needsDecision === true
+  const pendingReportsOf = team => reports.filter(report => !report.delivered && report.teamId === team.id && isPushableReport(report))
   const sortByOrder = (a, b) => a.stage - b.stage || a.seq - b.seq
 
   /** 汇总摘要文本。 */
+  /**
+   * 把待投递汇报渲染成「信封列表」：每行只放 summary 与证据缩写，受 digestBudget 限制。
+   * @returns 文本与真正写进去的汇报（只有这些才算已投递）
+   */
   function formatDigest(team, batch, total) {
-    const remaining = total - batch.length
-    const lines = [
-      `[团队汇报] 团队「${team.name}」有 ${total} 条汇报待读；本轮送达 ${batch.length} 条（按阶段、再按先后排序）。`,
-    ]
-    batch.forEach((report, index) => {
-      lines.push(`${index + 1}. ${report.name}${report.role === '' ? '' : `（${report.role}）`} · 阶段 ${report.stage} · ${report.state} · ${report.subject}`)
-      if (report.body !== '') lines.push(`   ${oneLine(report.body, config.bodyLimit)}`)
-    })
+    const head = `[团队汇报] 团队「${team.name}」有 ${total} 条待处理，本次送达：`
+    const lines = [head]
+    const included = []
+    let used = head.length
+    for (const report of batch) {
+      const evidence = oneLine(report.evidence ?? '', 200)
+      const line = `${included.length + 1}. #${report.seq} ${report.name} · ${report.state} · ${report.summary ?? report.subject ?? ''}`
+      const extra = evidence === '' ? '' : `\n   证据：${evidence}`
+      const cost = line.length + extra.length + 1
+      if (used + cost > Math.max(200, config.digestBudget) && included.length > 0) break
+      lines.push(line)
+      if (extra !== '') lines.push(extra)
+      if (report.needsDecision === true) lines.push('   ⚑ 需要你决定')
+      used += cost
+      included.push(report)
+    }
+    const remaining = total - included.length
     lines.push(remaining > 0
-      ? `（还剩 ${remaining} 条未读：用 team_collect 继续读取。不要逐条回复汇报者；需要安排下一步时用 team_dispatch。）`
-      : '（这是当前全部未读汇报。不要逐条回复汇报者；需要安排下一步时用 team_dispatch。）')
-    return lines.join('\n')
+      ? `（还有 ${remaining} 条：用 team_collect 继续读；要看完整细节用 team_collect { ids: [\"report-…\"] }。）`
+      : '（这是当前全部待处理汇报。不要逐条回复汇报者；需要安排下一步时用 team_dispatch。）')
+    return { text: lines.join('\n'), included }
   }
 
   /** 投递一批汇报给团队 Lead。 */
+  /** 唤醒预算：每小时次数 + 最小间隔（force 时只跳过间隔，不跳过次数上限除非 budget 为 0）。 */
+  function pushAllowed(team, force) {
+    const log = (pushLog.get(team.id) ?? []).filter(at => Date.now() - at < 3_600_000)
+    pushLog.set(team.id, log)
+    if (log.length > 0) {
+      const last = log[log.length - 1]
+      if (!force && Date.now() - last < config.minPushIntervalMs) return { ok: false, reason: 'cooldown' }
+    }
+    if (config.maxPushesPerHour > 0 && log.length >= config.maxPushesPerHour) {
+      return { ok: false, reason: 'budget' }
+    }
+    return { ok: true, reason: '' }
+  }
+
   async function flushReports(team, force) {
     if (delivering) return { delivered: 0, reason: 'busy' }
     if (team === null || team.lead === '') return { delivered: 0, reason: 'no-lead' }
     const pending = pendingReportsOf(team)
     if (pending.length === 0) return { delivered: 0, reason: 'empty' }
     if (!force && !(await leadIsIdle(team))) return { delivered: 0, reason: 'lead-busy' }
+    const budget = pushAllowed(team, force)
+    if (budget.ok !== true) return { delivered: 0, reason: budget.reason }
     delivering = true
     try {
       const batch = pending.slice().sort(sortByOrder).slice(0, Math.max(1, config.maxReportsPerDigest))
-      await promptSession(team.lead, formatDigest(team, batch, pending.length), 'queue')
+      const digest = formatDigest(team, batch, pending.length)
+      if (digest.included.length === 0) return { delivered: 0, reason: 'empty' }
+      await promptSession(team.lead, digest.text, 'queue')
       const deliveredAt = Date.now()
-      for (const report of batch) {
+      for (const report of digest.included) {
         report.delivered = true
         report.deliveredAt = deliveredAt
       }
+      pushLog.set(team.id, [...(pushLog.get(team.id) ?? []), deliveredAt].slice(-50))
       scheduleLedgerSave()
-      return { delivered: batch.length, reason: 'ok' }
+      return { delivered: digest.included.length, reason: 'ok', remaining: pending.length - digest.included.length }
     } catch (error) {
       return { delivered: 0, reason: 'failed', error: error instanceof Error ? error.message : String(error) }
     } finally {
@@ -957,15 +1070,38 @@ export async function apply(ctx, config) {
 
   // ---- 派活 ----
 
-  /** 把一份汇报挂到该成员最早未完成的派活上。 */
+  const OPEN_TASK_STATES = new Set(['dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'])
+  const isOpenTask = task => OPEN_TASK_STATES.has(task.state)
+
+  /** 把一份汇报挂到对应派活：优先按 taskId，其次按该成员最早的未完成任务。 */
   function linkReportToAssignment(team, report) {
-    const task = assignments.find(candidate => candidate.teamId === team.id
-      && candidate.sessionId === report.sessionId
-      && (candidate.state === 'dispatched' || candidate.state === 'paused'))
+    let task
+    if (typeof report.taskId === 'string' && report.taskId !== '' && report.taskId !== 'adhoc') {
+      task = assignments.find(candidate => candidate.teamId === team.id && candidate.id === report.taskId)
+    }
+    if (task === undefined) {
+      task = assignments.find(candidate => candidate.teamId === team.id
+        && candidate.sessionId === report.sessionId
+        && (candidate.state === 'dispatched' || candidate.state === 'paused' || candidate.state === 'running'))
+    }
     if (task === undefined) return
     task.lastReportId = report.id
     task.reportedAt = Date.now()
-    if (report.state === 'done' || report.state === 'blocked') task.state = report.state
+    task.summary = report.summary ?? task.summary ?? ''
+    if (report.state === 'progress') {
+      if (task.state === 'dispatched' || task.state === 'paused') task.state = 'running'
+      return
+    }
+    task.evidence = report.evidence ?? ''
+    task.needsDecision = report.needsDecision === true
+    if (report.state === 'blocked') {
+      task.state = 'blocked'
+      return
+    }
+    if (report.state === 'done') {
+      task.state = 'awaiting-acceptance'
+      task.awaitingSince = Date.now()
+    }
   }
 
   /** 解析派活目标：成员名、session id 或 all。 */
@@ -983,14 +1119,18 @@ export async function apply(ctx, config) {
     return team.members.filter(member => member.name.toLowerCase() === lowered)
   }
 
-  /** 派活消息正文。 */
-  function dispatchText(team, member, taskText) {
-    const header = config.briefOnDispatch && !briefed.has(member.sessionId)
-      ? `[团队协作] 团队「${team.name}」：你是成员 ${memberLabel(member)}，阶段 ${member.stage}。Lead 会话是 ${team.lead}。\n`
-        + '任务完成后用 team_report 汇报（subject/body/state=done|blocked|progress）；Lead 空闲时会读到，不要直接给 Lead 发消息。\n---\n'
-      : `[团队协作] ${memberLabel(member)}：\n`
+  /** 派活消息正文：带上任务编号与汇报格式要求。 */
+  function dispatchText(team, member, taskText, taskId) {
+    const brief = config.briefOnDispatch && !briefed.has(member.sessionId)
+      ? `[团队协作] 团队「${team.name}」：你是成员 ${memberLabel(member)}，优先级 ${member.stage}。Lead 会话是 ${team.lead}。\n`
+      : '[团队协作] '
     briefed.add(member.sessionId)
-    return `${header}${taskText}`
+    const rules = `任务编号：${taskId}\n`
+      + '完成后用 team_report 汇报（必填）：taskId 填上面的编号、state=done|blocked|progress、'
+      + `summary（≤${config.summaryLimit} 字）、evidence（命令/测试结果/commit 等证据）。\n`
+      + 'progress 只更新看板、不会打扰 Lead；done 会进入待验收，blocked 需要决定。详情可放 body。\n'
+      + '不要直接给 Lead 发消息。\n---\n'
+    return `${brief}${rules}${taskText}`
   }
 
   /** 执行一次派活。 */
@@ -1003,31 +1143,40 @@ export async function apply(ctx, config) {
         continue
       }
       for (const member of targets) {
+        const seq = ++taskSeq
+        const assignment = {
+          id: `task-${Date.now()}-${seq}`,
+          seq,
+          teamId: team.id,
+          sessionId: member.sessionId,
+          name: member.name,
+          subject: oneLine(task.text, 60),
+          text: String(task.text ?? '').slice(0, 4000),
+          dispatchedAt: Date.now(),
+          state: 'dispatched',
+          resumedAt: 0,
+          resumeCount: 0,
+          lastReportId: '',
+          summary: '',
+          evidence: '',
+          needsDecision: false,
+          awaitingSince: 0,
+          rejectReason: '',
+        }
+        assignments.push(assignment)
         try {
-          await promptSession(member.sessionId, dispatchText(team, member, task.text), mode, signal)
-          const seq = ++taskSeq
-          assignments.push({
-            id: `task-${Date.now()}-${seq}`,
-            seq,
-            teamId: team.id,
-            sessionId: member.sessionId,
-            name: member.name,
-            subject: oneLine(task.text, 60),
-            text: String(task.text ?? '').slice(0, 2000),
-            dispatchedAt: Date.now(),
-            state: 'dispatched',
-            resumedAt: 0,
-            resumeCount: 0,
-            lastReportId: '',
-          })
+          await promptSession(member.sessionId, dispatchText(team, member, task.text, assignment.id), mode, signal)
           scheduleLedgerSave()
-          results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '' })
+          results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id })
         } catch (error) {
+          assignment.state = 'undelivered'
+          scheduleLedgerSave()
           results.push({
             sessionId: member.sessionId,
             name: member.name,
             ok: false,
             error: error instanceof Error ? error.message : String(error),
+            taskId: assignment.id,
           })
         }
       }
@@ -1398,12 +1547,15 @@ export async function apply(ctx, config) {
 
     register({
       name: 'team_collect',
-      description: 'Read the reports queued by team members, oldest stage first. Reports are removed from the queue once listed.',
+      description: 'Read queued reports, or fetch full details by id. Listed reports leave the queue; ids lookups always return the stored original.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          limit: { type: 'integer', default: 20, description: 'Maximum reports to return, 1-50.' },
+          limit: { type: 'integer', default: 20, description: 'Maximum queued reports to return, 1-50.' },
+          ids: { type: 'array', items: { type: 'string' }, description: 'Fetch these report ids instead of the queue (full bodies).' },
+          sinceSeq: { type: 'integer', description: 'Only queued reports with seq greater than this.' },
+          taskId: { type: 'string', description: 'Only queued reports for this task id.' },
         },
       },
       output: {
@@ -1417,13 +1569,20 @@ export async function apply(ctx, config) {
               items: {
                 type: 'object',
                 additionalProperties: false,
-                required: ['from', 'role', 'stage', 'state', 'subject', 'body', 'createdAt'],
+                required: ['id', 'seq', 'from', 'role', 'stage', 'state', 'subject', 'body', 'createdAt'],
                 properties: {
+                  id: { type: 'string' },
+                  seq: { type: 'integer' },
+                  taskId: { type: 'string' },
                   from: { type: 'string' },
                   role: { type: 'string' },
                   stage: { type: 'number' },
                   state: { type: 'string' },
                   subject: { type: 'string' },
+                  evidence: { type: 'string' },
+                  changed: { type: 'array', items: { type: 'string' } },
+                  risks: { type: 'array', items: { type: 'string' } },
+                  needsDecision: { type: 'boolean' },
                   body: { type: 'string' },
                   createdAt: { type: 'string' },
                 },
@@ -1443,8 +1602,46 @@ export async function apply(ctx, config) {
       async execute(args, exec) {
         const team = requireTeam(exec.agent?.id, 'team_collect')
         if (exec.agent.id !== team.lead) throw new Error('team_collect 只对 Lead 开放')
+
+        const shape = report => ({
+          id: report.id,
+          seq: report.seq,
+          taskId: report.taskId ?? '',
+          from: report.name,
+          role: report.role,
+          stage: report.stage,
+          state: report.state,
+          subject: report.subject ?? report.summary ?? '',
+          evidence: report.evidence ?? '',
+          changed: Array.isArray(report.changed) ? report.changed : [],
+          risks: Array.isArray(report.risks) ? report.risks : [],
+          needsDecision: report.needsDecision === true,
+          // 回取不截断正文：这是「压缩不丢信息」的保证。
+          body: String(report.body ?? ''),
+          createdAt: report.createdAt,
+        })
+
+        // 按 id 回取：不消费队列，返回完整原始记录（内存 → 追加日志 → 归档）。
+        if (Array.isArray(args.ids) && args.ids.length > 0) {
+          const ids = args.ids.map(id => String(id ?? '').trim()).filter(id => id !== '').slice(0, 50)
+          const found = []
+          const missing = []
+          for (const id of ids) {
+            const record = await findReportById(id)
+            if (record === null) missing.push(id)
+            else found.push(shape(record))
+          }
+          return { reports: found, remaining: pendingReportsOf(team).length, missing }
+        }
+
         const limit = Math.min(50, Math.max(1, Number.isFinite(args.limit) ? Math.trunc(args.limit) : 20))
-        const pending = pendingReportsOf(team).slice().sort(sortByOrder)
+        const sinceSeq = Number.isFinite(args.sinceSeq) ? Number(args.sinceSeq) : -1
+        const taskFilter = String(args.taskId ?? '').trim()
+        const pending = pendingReportsOf(team)
+          .filter(report => report.seq > sinceSeq)
+          .filter(report => taskFilter === '' || report.taskId === taskFilter)
+          .slice()
+          .sort(sortByOrder)
         const batch = pending.slice(0, limit)
         for (const report of batch) {
           report.delivered = true
@@ -1452,15 +1649,7 @@ export async function apply(ctx, config) {
         }
         scheduleLedgerSave()
         return {
-          reports: batch.map(report => ({
-            from: report.name,
-            role: report.role,
-            stage: report.stage,
-            state: report.state,
-            subject: report.subject,
-            body: oneLine(report.body, 2000),
-            createdAt: report.createdAt,
-          })),
+          reports: batch.map(shape),
           remaining: pendingReportsOf(team).length,
         }
       },
@@ -1468,16 +1657,22 @@ export async function apply(ctx, config) {
 
     register({
       name: 'team_report',
-      description: 'Report progress or a result back to your team Lead. The report is queued here and reaches the Lead in order when it is idle; nobody interrupts its current turn.',
+      description: 'Report a task result as a structured envelope. Only done/blocked/needsDecision reach the Lead; progress just updates the board. The Lead reads it when idle — nobody interrupts its turn.',
       parameters: {
         type: 'object',
         additionalProperties: false,
-        required: ['subject', 'body'],
+        required: ['taskId', 'state', 'summary', 'evidence'],
         properties: {
-          subject: { type: 'string', description: 'One-line summary of what you did or found.' },
-          body: { type: 'string', description: 'Details the Lead needs: result, files, blockers, next step.' },
-          state: { type: 'string', enum: ['progress', 'done', 'blocked'], default: 'done', description: 'progress keeps the task open; done finishes it; blocked needs a decision.' },
-          stage: { type: 'integer', description: 'Optional stage override for delivery ordering; defaults to your member stage.' },
+          taskId: { type: 'string', description: 'Task id from the dispatch message ("任务编号"). Use "adhoc" only for unsolicited findings.' },
+          state: { type: 'string', enum: ['progress', 'done', 'blocked'], default: 'done', description: 'progress = board only; done = waiting for acceptance; blocked = needs a decision.' },
+          summary: { type: 'string', description: 'One line (<=160 chars): what you did or concluded.' },
+          evidence: { type: 'string', description: 'Required proof: command output, test result, or commit hash.' },
+          changed: { type: 'array', items: { type: 'string' }, description: 'Files or modules you touched.' },
+          risks: { type: 'array', items: { type: 'string' }, description: 'Known risks or follow-ups.' },
+          needsDecision: { type: 'boolean', description: 'Set true when the Lead must decide something.' },
+          body: { type: 'string', description: 'Optional details; stored in the ledger but not pushed to the Lead.' },
+          subject: { type: 'string', description: 'Deprecated alias of summary.' },
+          stage: { type: 'integer', description: 'Optional stage override for delivery ordering.' },
         },
       },
       output: {
@@ -1504,10 +1699,25 @@ export async function apply(ctx, config) {
         if (exec.agent.id === team.lead) throw new Error('Lead 不需要用 team_report 汇报给自己')
         const member = team.members.find(item => item.sessionId === exec.agent.id)
         if (!member) throw new Error(`当前会话 ${exec.agent.id} 不在团队名单里`)
-        const subject = String(args.subject ?? '').trim()
+        const state = ['progress', 'done', 'blocked'].includes(args.state) ? args.state : 'done'
+        const summary = oneLine(args.summary ?? args.subject ?? '', config.summaryLimit)
+        if (summary === '') throw new Error('summary 不能为空（一句话说明做了什么/结论）')
+        const evidence = String(args.evidence ?? '').trim()
+        if (config.requireEvidence && evidence === '') {
+          throw new Error('evidence 必填：请贴命令输出、测试结果或 commit（例如 "npm test: 32/32"）')
+        }
+        const changed = (Array.isArray(args.changed) ? args.changed : [])
+          .map(item => String(item ?? '').trim())
+          .filter(item => item !== '')
+          .slice(0, 12)
+        const risks = (Array.isArray(args.risks) ? args.risks : [])
+          .map(item => String(item ?? '').trim())
+          .filter(item => item !== '')
+          .slice(0, 8)
+        const needsDecision = args.needsDecision === true
         const body = String(args.body ?? '').trim()
-        if (subject === '') throw new Error('subject 不能为空')
-        const stage = Number.isFinite(args.stage) ? Number(args.stage) : member.stage
+        const taskId = String(args.taskId ?? '').trim() || 'adhoc'
+        const pushable = PUSHABLE_STATES.has(state) || needsDecision
         const report = {
           id: `report-${Date.now()}-${++reportSeq}`,
           seq: reportSeq,
@@ -1515,19 +1725,28 @@ export async function apply(ctx, config) {
           sessionId: member.sessionId,
           name: member.name,
           role: member.role,
-          stage,
-          state: ['progress', 'done', 'blocked'].includes(args.state) ? args.state : 'done',
-          subject,
+          stage: Number.isFinite(args.stage) ? Number(args.stage) : member.stage,
+          taskId,
+          state,
+          summary,
+          subject: summary,
+          evidence,
+          changed,
+          risks,
+          needsDecision,
+          // progress 只更新看板：直接视为「不需要推送」，避免占用待读计数。
+          pushable,
           body,
           createdAt: new Date().toISOString(),
-          delivered: false,
-          deliveredAt: 0,
+          delivered: pushable === false,
+          deliveredAt: pushable === false ? Date.now() : 0,
         }
         reports.push(report)
-        if (reports.length > MAX_REPORTS) reports.splice(0, reports.length - MAX_REPORTS)
+        appendReportRecord(report)
+        archiveOldReports()
         linkReportToAssignment(team, report)
         scheduleLedgerSave()
-        scheduleDelivery(team, false)
+        if (pushable) scheduleDelivery(team, false)
         return {
           queued: true,
           position: pendingReportsOf(team).filter(item => item !== report).length,
@@ -1839,12 +2058,17 @@ export async function apply(ctx, config) {
           .slice(-50)
           .map(async task => {
             const summary = summaries?.get(task.sessionId)
-            const open = task.state === 'dispatched' || task.state === 'paused'
+            const open = isOpenTask(task)
             return {
               id: task.id,
               sessionId: task.sessionId,
               name: task.name,
               subject: task.subject,
+              summary: task.summary ?? '',
+              evidence: task.evidence ?? '',
+              needsDecision: task.needsDecision === true,
+              awaitingSince: Number(task.awaitingSince ?? 0),
+              rejectReason: task.rejectReason ?? '',
               state: task.state,
               running: summary?.running === true,
               stale: open ? await assignmentStale(task, summaries, nowMs) : false,
@@ -1859,7 +2083,8 @@ export async function apply(ctx, config) {
           cwd: team.cwd,
           lead: team.lead,
           members,
-          openTasks: teamTasks.filter(task => task.state === 'dispatched' || task.state === 'paused').length,
+          openTasks: teamTasks.filter(isOpenTask).length,
+          awaitingAcceptance: teamTasks.filter(task => task.state === 'awaiting-acceptance').length,
           taskTotal: teamTasks.length,
           tasks,
           pendingReports: pendingReportsOf(team).length,
@@ -1899,8 +2124,9 @@ export async function apply(ctx, config) {
             leadName: leadMember?.name ?? '',
             memberCount: team.members.length,
             runningCount: running,
-            openTasks: assignments.filter(task => task.teamId === team.id
-              && (task.state === 'dispatched' || task.state === 'paused')).length,
+            openTasks: assignments.filter(task => task.teamId === team.id && isOpenTask(task)).length,
+            awaitingAcceptance: assignments.filter(task => task.teamId === team.id
+              && task.state === 'awaiting-acceptance').length,
             pendingReports: pendingReportsOf(team).length,
           }
         })
@@ -2189,6 +2415,39 @@ export async function apply(ctx, config) {
             // 面板实机尺寸回传（仅用于排查布局问题，不参与业务）。
             if (body.metrics !== undefined && body.metrics !== null) lastLayout = body.metrics
             return { ok: true }
+          }
+          case 'accept-task': {
+            const taskId = String(body.taskId ?? '').trim()
+            const task = assignments.find(candidate => candidate.id === taskId)
+            if (task === undefined) throw new Error('没有这个任务')
+            if (task.state !== 'awaiting-acceptance') throw new Error('只有待验收的任务可以通过验收')
+            task.state = 'accepted'
+            task.acceptedAt = Date.now()
+            scheduleLedgerSave()
+            try {
+              await promptSession(task.sessionId, `[团队协作] 任务 ${task.id}「${task.subject}」已通过验收，无需再改。`, 'queue', idleSignal())
+            } catch { /* 通知失败不影响验收 */ }
+            return { ok: true, taskId: task.id, state: task.state }
+          }
+          case 'reject-task': {
+            const taskId = String(body.taskId ?? '').trim()
+            const task = assignments.find(candidate => candidate.id === taskId)
+            if (task === undefined) throw new Error('没有这个任务')
+            if (task.state !== 'awaiting-acceptance') throw new Error('只有待验收的任务可以打回')
+            const reason = String(body.reason ?? '').trim() || '未通过验收，请按证据补齐后重报'
+            task.state = 'dispatched'
+            task.rejectReason = reason
+            task.rejectedAt = Date.now()
+            task.resumeCount = Number(task.resumeCount ?? 0) + 1
+            task.dispatchedAt = Date.now()
+            scheduleLedgerSave()
+            await promptSession(
+              task.sessionId,
+              `[团队协作] 任务 ${task.id}「${task.subject}」未通过验收，请按下面意见整改后重新用 team_report 汇报（带新的 evidence）。\n---\n${reason}`,
+              'queue',
+              idleSignal(),
+            )
+            return { ok: true, taskId: task.id, state: task.state, reason }
           }
           case 'attach-workspace': {
             const team = targetTeam(body)

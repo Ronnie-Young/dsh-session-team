@@ -353,8 +353,8 @@ test('汇报按阶段排序，且只在 Lead 空闲时成批投递', async () =>
   const h = await harness(TEAM)
   h.setStatus('session-lead', { active: true, running: true })
 
-  await h.tool('team_report').execute({ subject: 'A 完成', body: '后端接口', state: 'done' }, h.exec('session-a'))
-  await h.tool('team_report').execute({ subject: 'B 完成', body: '验收通过', state: 'done' }, h.exec('session-b'))
+  await h.tool('team_report').execute({ subject: 'A 完成', body: '后端接口', state: 'done', evidence: 'npm test: 32/32' }, h.exec('session-a'))
+  await h.tool('team_report').execute({ subject: 'B 完成', body: '验收通过', state: 'done', evidence: 'npm test: 32/32' }, h.exec('session-b'))
   await tick()
   assert.equal(h.prompts.length, 0, 'Lead 运行中不得投递')
 
@@ -376,8 +376,8 @@ test('汇报按阶段排序，且只在 Lead 空闲时成批投递', async () =>
 
 test('team_collect 自己按阶段消费汇报', async () => {
   const h = await harness({ ...TEAM, deliverOnIdle: false })
-  await h.tool('team_report').execute({ subject: '后端', body: 'ok', state: 'done', stage: 3 }, h.exec('session-a'))
-  await h.tool('team_report').execute({ subject: '验收', body: 'ok', state: 'done', stage: 1 }, h.exec('session-b'))
+  await h.tool('team_report').execute({ subject: '后端', body: 'ok', state: 'done', evidence: 'npm test: 32/32', stage: 3 }, h.exec('session-a'))
+  await h.tool('team_report').execute({ subject: '验收', body: 'ok', state: 'done', evidence: 'npm test: 32/32', stage: 1 }, h.exec('session-b'))
 
   const first = await h.tool('team_collect').execute({ limit: 1 }, h.exec('session-lead'))
   assert.equal(first.reports.length, 1)
@@ -411,7 +411,9 @@ test('team_dispatch 给所有非 Lead 成员派活，并附带身份说明', asy
 test('team_roster 汇总每个成员的在线状态与待读汇报', async () => {
   const h = await harness({ ...TEAM, deliverOnIdle: false })
   h.setStatus('session-a', { active: true, running: true })
-  await h.tool('team_report').execute({ subject: '进度', body: '一半', state: 'progress' }, h.exec('session-b'))
+  await h.tool('team_report').execute({
+    subject: '进度', body: '一半', state: 'progress', evidence: 'npm test: 32/32', needsDecision: true
+  }, h.exec('session-b'))
   const view = await h.tool('team_roster').execute({}, h.exec('session-lead'))
   assert.equal(view.pendingReports, 1)
   assert.equal(view.lead, 'session-lead')
@@ -426,16 +428,43 @@ test('一次投递的条数受 maxReportsPerDigest 限制', async () => {
   const h = await harness({ ...TEAM, maxReportsPerDigest: 1 })
   h.setStatus('session-lead', { active: true, running: false })
   for (const [index, sessionId] of ['session-a', 'session-b'].entries()) {
-    await h.tool('team_report').execute({ subject: `第 ${index + 1} 条`, body: 'x', state: 'progress' }, h.exec(sessionId))
+    await h.tool('team_report').execute({
+      subject: `第 ${index + 1} 条`, body: 'x', state: 'done', evidence: 'npm test: 32/32'
+    }, h.exec(sessionId))
   }
   h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
   await tick()
   assert.equal(h.prompts.length, 1)
-  assert.match(h.prompts[0].content[0].text, /还剩 1 条/)
+  assert.match(h.prompts[0].content[0].text, /还有 1 条/)
 
+  // 冷却窗口内再次空闲不会立刻再唤醒（预算生效）
   h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
   await tick()
+  assert.equal(h.prompts.length, 1, '最小间隔内不得再次唤醒')
+
+  // 手动投递（force）可以突破冷却
+  const flushed = await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
+  assert.equal(flushed.ok, true)
   assert.equal(h.prompts.length, 2)
+})
+
+test('每小时唤醒次数受 maxPushesPerHour 限制', async () => {
+  const h = await harness({ ...TEAM, maxPushesPerHour: 1, minPushIntervalMs: 0, maxReportsPerDigest: 1 })
+  h.setStatus('session-lead', { active: true, running: false })
+  for (const [index, sessionId] of ['session-a', 'session-b'].entries()) {
+    await h.tool('team_report').execute({
+      subject: `第 ${index + 1} 条`, body: 'x', state: 'done', evidence: 'npm test: 32/32'
+    }, h.exec(sessionId))
+  }
+  h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
+  await tick()
+  assert.equal(h.prompts.length, 1)
+  h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
+  await tick()
+  assert.equal(h.prompts.length, 1, '超过每小时预算后不再自动唤醒')
+
+  const flushed = await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
+  assert.equal(flushed.reason, 'budget', '手动投递也受预算约束')
 })
 
 test('面板路由：读取快照、改名单、指定 Lead', async () => {
@@ -541,10 +570,21 @@ test('派活记入任务台账，done 汇报后关闭', async () => {
   assert.match(task.subject, /验收清单/)
   assert.equal(task.state, 'dispatched')
 
-  await h.tool('team_report').execute({ subject: '验收完成', body: 'ok', state: 'done' }, h.exec('session-b'))
+  await h.tool('team_report').execute({ subject: '验收完成', body: 'ok', state: 'done', evidence: 'npm test: 32/32' }, h.exec('session-b'))
+  const awaiting = await h.callRoute('/session-team/state')
+  const pendingTask = awaiting.team.tasks.find(item => item.name === 'qa')
+  assert.equal(pendingTask.state, 'awaiting-acceptance')
+  assert.equal(awaiting.team.awaitingAcceptance, 1)
+
+  const accepted = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'accept-task', taskId: pendingTask.id },
+  })
+  assert.equal(accepted.ok, true)
   const after = await h.callRoute('/session-team/state')
   assert.equal(after.team.openTasks, 0)
-  assert.equal(after.team.tasks.find(item => item.name === 'qa').state, 'done')
+  assert.equal(after.team.awaitingAcceptance, 0)
+  assert.equal(after.team.tasks.find(item => item.name === 'qa').state, 'accepted')
 })
 
 test('中断后可恢复：dry-run 只报告，恢复会发「先汇报再继续」提示', async () => {
@@ -570,11 +610,11 @@ test('重启后从台账恢复未送达汇报与未完成任务', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'session-team-ledger-'))
   const first = await harness({ ...TEAM, deliverOnIdle: false }, { stateDir: dir })
   await first.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '实现接口' }] }, first.exec('session-lead'))
-  await first.tool('team_report').execute({ subject: '进行中', body: 'x', state: 'progress' }, first.exec('session-a'))
+  await first.tool('team_report').execute({ subject: '进行中', body: 'x', state: 'progress', evidence: 'npm test: 32/32' }, first.exec('session-a'))
   await tick(500)
   const second = await harness({ ...TEAM, deliverOnIdle: false }, { stateDir: dir })
   const state = await second.callRoute('/session-team/state')
-  assert.equal(state.team.pendingReports, 1)
+  assert.equal(state.team.pendingReports, 0, 'progress 只更新看板，不进待读')
   assert.equal(state.team.openTasks, 1)
   assert.equal(state.team.tasks[0].name, 'backend')
   assert.match(second.teamsFile, /teams.json/)
@@ -594,7 +634,11 @@ test('可以手动登记已在进行的任务，并参与恢复', async () => {
   await tick(20)
   assert.equal(state.team.tasks[0].stale, false)
   // done 汇报后自动关闭
-  await h.tool('team_report').execute({ subject: '收尾', body: 'ok', state: 'done' }, h.exec('session-b'))
+  await h.tool('team_report').execute({ subject: '收尾', body: 'ok', state: 'done', evidence: 'npm test: 32/32' }, h.exec('session-b'))
+  const awaiting = await h.callRoute('/session-team/state')
+  assert.equal(awaiting.team.awaitingAcceptance, 1)
+  const taskId = awaiting.team.tasks[0].id
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'accept-task', taskId } })
   const after = await h.callRoute('/session-team/state')
   assert.equal(after.team.openTasks, 0)
 })
@@ -683,7 +727,9 @@ test('多团队：工具与会话按调用者所在团队隔离', async () => {
   assert.equal(rosterB.team, 'Team B')
   assert.deepEqual(rosterB.members.map(member => member.name).sort(), ['devB', 'leadB'])
 
-  await h.tool('team_report').execute({ subject: 'A 进度', body: 'x', state: 'progress' }, h.exec('session-new-2'))
+  await h.tool('team_report').execute({
+    subject: 'A 进度', body: 'x', state: 'progress', evidence: 'npm test: 32/32', needsDecision: true
+  }, h.exec('session-new-2'))
   const stateA = await h.callRoute(`/session-team/state?team=${teamA.team.id}`)
   assert.equal(stateA.team.pendingReports, 1)
   const stateB = await h.callRoute(`/session-team/state?team=${teamB.team.id}`)
@@ -1027,6 +1073,84 @@ test('通知模式切换与手动发送', async () => {
   assert.equal(flushed.ok, true)
   const after = await h.callRoute('/session-team/state')
   assert.equal(after.team.pendingNotices, 0, '手动发送后应清空待通知')
+})
+
+test('team_report 强制 evidence，progress 不进待读', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  await assert.rejects(
+    () => h.tool('team_report').execute({ taskId: 'adhoc', state: 'done', summary: '完成' }, h.exec('session-a')),
+    /evidence 必填/,
+  )
+
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'progress', summary: '做了一半', evidence: 'git diff --stat: 3 files'
+  }, h.exec('session-a'))
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.pendingReports, 0, 'progress 只更新看板')
+  assert.equal(h.prompts.length, 0)
+})
+
+test('done 缺证据被拒；带证据后进入待验收，打回会重新派活', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const dispatched = await h.tool('team_dispatch').execute(
+    { tasks: [{ target: 'backend', text: '实现接口' }] },
+    h.exec('session-lead'),
+  )
+  const taskId = dispatched.results[0].taskId
+  assert.match(String(taskId), /^task-/)
+
+  await h.tool('team_report').execute({
+    taskId, state: 'done', summary: '接口完成', evidence: 'npm test: 40/40'
+  }, h.exec('session-a'))
+
+  let state = await h.callRoute('/session-team/state')
+  let task = state.team.tasks.find(item => item.id === taskId)
+  assert.equal(task.state, 'awaiting-acceptance')
+  assert.equal(task.evidence, 'npm test: 40/40')
+  assert.equal(state.team.awaitingAcceptance, 1)
+
+  const rejected = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'reject-task', taskId, reason: '缺少错误分支测试' },
+  })
+  assert.equal(rejected.ok, true)
+  assert.equal(rejected.state, 'dispatched')
+  const reminder = h.prompts.at(-1)
+  assert.match(reminder.content[0].text, /缺少错误分支测试/)
+
+  // 打回后再次汇报（带新证据）可再次进入待验收
+  await h.tool('team_report').execute({
+    taskId, state: 'done', summary: '补了错误分支', evidence: 'npm test: 42/42'
+  }, h.exec('session-a'))
+  state = await h.callRoute('/session-team/state')
+  task = state.team.tasks.find(item => item.id === taskId)
+  assert.equal(task.state, 'awaiting-acceptance')
+  assert.equal(task.rejectReason, '缺少错误分支测试')
+
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'accept-task', taskId } })
+  state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.tasks.find(item => item.id === taskId).state, 'accepted')
+  assert.equal(state.team.openTasks, 0)
+})
+
+test('按 id 回取汇报：正文不截断，且被归档后仍可取回', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'session-team-archive-'))
+  const longBody = 'x'.repeat(3000)
+  const h = await harness({ ...TEAM, deliverOnIdle: false, maxReportsPerDigest: 200 }, { stateDir: dir })
+  const first = await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'done', summary: '长正文', evidence: 'npm test: 1/1', body: longBody
+  }, h.exec('session-a'))
+  assert.equal(first.queued, true)
+
+  const listed = await h.tool('team_collect').execute({ limit: 5 }, h.exec('session-lead'))
+  const id = listed.reports[0].id
+  const fetched = await h.tool('team_collect').execute({ ids: [id] }, h.exec('session-lead'))
+  assert.equal(fetched.reports.length, 1)
+  assert.equal(fetched.reports[0].body.length, 3000, '回取不得截断正文')
+
+  const missing = await h.tool('team_collect').execute({ ids: ['report-does-not-exist'] }, h.exec('session-lead'))
+  assert.deepEqual(missing.missing, ['report-does-not-exist'])
+  await rm(dir, { recursive: true, force: true })
 })
 
 test('未知操作返回错误而不是抛出面板路由', async () => {
