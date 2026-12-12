@@ -334,7 +334,7 @@ test('Config 提供可用的默认值', () => {
 test('注册工具：编排/验收类给 Lead，汇报类给成员', async () => {
   const h = await harness(TEAM)
   assert.deepEqual(h.tools.map(definition => definition.name).sort(),
-    ['team_accept', 'team_collect', 'team_dispatch', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster'])
+    ['team_accept', 'team_collect', 'team_dispatch', 'team_doc', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster'])
 })
 
 test('工具可见性按角色分流：Lead 看编排类，成员只看汇报', async () => {
@@ -1418,6 +1418,84 @@ test('摘要按 blocked > done 排序', async () => {
   await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
   const text = h.prompts.at(-1).content[0].text
   assert.ok(text.indexOf('阻塞项') < text.indexOf('完成项'), '卡住的排前面')
+})
+
+test('需要文档的任务：生成工单、验收被文档口挡住、文档角色完成后放行', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'set-doc-owner', sessionId: 'session-b' },
+  })
+  const state0 = await h.callRoute('/session-team/state')
+  assert.equal(state0.team.docOwner, 'session-b')
+
+  const dispatched = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '改登录接口', docs: true }],
+  }, h.exec('session-lead'))
+  const taskId = dispatched.results[0].taskId
+
+  await h.tool('team_report').execute({
+    taskId, state: 'done', summary: '登录接口已改', evidence: 'npm test: 41/41'
+  }, h.exec('session-a'))
+
+  const state1 = await h.callRoute('/session-team/state')
+  assert.equal(state1.team.docPending, 1, '生成一张文档工单')
+  const task = state1.team.tasks.find(item => item.id === taskId)
+  assert.equal(task.docStatus, 'pending')
+
+  await assert.rejects(
+    () => h.tool('team_accept').execute({ taskIds: [taskId] }, h.exec('session-lead')),
+    /缺文档/,
+  )
+
+  const list = await h.tool('team_doc').execute({ action: 'list' }, h.exec('session-b'))
+  assert.equal(list.tickets.length, 1)
+  const ticketId = list.tickets[0].id
+  const done = await h.tool('team_doc').execute({
+    action: 'complete', ticketId, summary: '接口文档已更新', paths: ['docs/api.md'],
+  }, h.exec('session-b'))
+  assert.equal(done.completed, ticketId)
+
+  const accepted = await h.tool('team_accept').execute({ taskIds: [taskId] }, h.exec('session-lead'))
+  assert.equal(accepted.accepted, 1)
+  const state2 = await h.callRoute('/session-team/state')
+  assert.equal(state2.team.docPending, 0)
+  assert.equal(state2.team.tasks.find(item => item.id === taskId).docStatus, 'done')
+})
+
+test('无文档标记的任务不受文档口影响', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'set-doc-owner', sessionId: 'session-b' } })
+  const dispatched = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '纯调研' }],
+  }, h.exec('session-lead'))
+  await h.tool('team_report').execute({
+    taskId: dispatched.results[0].taskId, state: 'done', summary: '调研完成', evidence: '结论见正文'
+  }, h.exec('session-a'))
+  const accepted = await h.tool('team_accept').execute({ taskIds: [dispatched.results[0].taskId] }, h.exec('session-lead'))
+  assert.equal(accepted.accepted, 1)
+})
+
+test('文档工单会合并，且只下发给文档角色', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0 })
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'set-doc-owner', sessionId: 'session-b' } })
+  h.setStatus('session-b', { active: true, running: false })
+  const d = await h.tool('team_dispatch').execute({
+    tasks: [
+      { target: 'backend', text: 'A', docs: true },
+      { target: 'backend', text: 'B', docs: true },
+    ],
+  }, h.exec('session-lead'))
+  for (const item of d.results) {
+    await h.tool('team_report').execute({ taskId: item.taskId, state: 'done', summary: item.taskId, evidence: 'x' }, h.exec('session-a'))
+  }
+  await tick(30)
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.docPending, 1, '两张任务合成一张工单')
+  const ticket = (await h.tool('team_doc').execute({ action: 'list' }, h.exec('session-b'))).tickets[0]
+  assert.equal(ticket.taskIds.length, 2)
+  const docMessages = h.prompts.filter(message => message.sessionId === 'session-b' && message.content[0].text.includes('文档工单'))
+  assert.equal(docMessages.length, 1, '文档角色收到一条合并消息')
+  assert.equal(h.prompts.filter(message => message.content[0].text.includes('文档工单') && message.sessionId !== 'session-b').length, 0)
 })
 
 test('未知操作返回错误而不是抛出面板路由', async () => {

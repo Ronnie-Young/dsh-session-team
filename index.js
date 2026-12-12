@@ -47,6 +47,7 @@ export const inject = []
 const MAX_REPORTS = 200
 /** 台账里保留的派活条数。 */
 const MAX_ASSIGNMENTS = 100
+const MAX_DOC_TICKETS = 100
 const MAX_NOTICES = 50
 /** 会进入 Lead 上下文的汇报状态。 */
 const PUSHABLE_STATES = new Set(['done', 'blocked'])
@@ -138,6 +139,8 @@ function normalizeTeam(raw, index) {
     members,
     // 成员变动通知：manual = 只在用户点「发送变更通知」时投递；auto = Lead 空闲即投递。
     notifyMode: raw.notifyMode === 'auto' ? 'auto' : 'manual',
+    docOwner: typeof raw.docOwner === 'string' ? raw.docOwner : '',
+    docPaths: Array.isArray(raw.docPaths) ? raw.docPaths.map(item => String(item)).filter(item => item !== '') : [],
     createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : Date.now(),
   }
 }
@@ -165,9 +168,12 @@ export async function apply(ctx, config) {
   const reports = []
   const assignments = []
   const notices = []
+  /** 文档工单：任务进入待验收且标记需要文档时生成。 */
+  const docTickets = []
   let reportSeq = 0
   let taskSeq = 0
   let noticeSeq = 0
+  let docSeq = 0
   let ledgerChain = Promise.resolve()
   let reportChain = Promise.resolve()
   const reportsFile = join(stateRoot, 'reports.jsonl')
@@ -183,6 +189,7 @@ export async function apply(ctx, config) {
   const correctionLog = new Map()
   const urgentWakeLog = new Map()
   const outboxTimers = new Map()
+  const docTimers = new Map()
   const noticeTimers = new Map()
   let delivering = false
   let noticeDelivering = false
@@ -299,6 +306,15 @@ export async function apply(ctx, config) {
         taskSeq = Math.max(taskSeq, Number(task.seq) || 0)
       }
     }
+    if (Array.isArray(data.docTickets)) {
+      for (const ticket of data.docTickets) {
+        if (ticket === null || typeof ticket !== 'object' || typeof ticket.id !== 'string') continue
+        if (typeof ticket.teamId !== 'string') ticket.teamId = ''
+        if (!Array.isArray(ticket.taskIds)) ticket.taskIds = []
+        docTickets.push(ticket)
+        docSeq = Math.max(docSeq, Number(String(ticket.id).split('-').pop()) || 0)
+      }
+    }
     if (Array.isArray(data.notices)) {
       for (const notice of data.notices) {
         if (notice === null || typeof notice !== 'object' || typeof notice.text !== 'string') continue
@@ -389,6 +405,7 @@ export async function apply(ctx, config) {
       version: 1,
       savedAt: new Date().toISOString(),
       assignments: assignments.slice(-MAX_ASSIGNMENTS),
+      docTickets: docTickets.slice(-MAX_DOC_TICKETS),
       reports: [...reports.filter(report => !report.delivered), ...reports.filter(report => report.delivered).slice(-50)],
       notices: [...notices.filter(notice => !notice.delivered), ...notices.filter(notice => notice.delivered).slice(-20)],
     }, null, 2)
@@ -1013,6 +1030,7 @@ export async function apply(ctx, config) {
   function sweepPending() {
     for (const team of teams) {
       if (outboxOf(team, '').length > 0) scheduleOutboxFlush(team)
+      if (pendingDocTicketsOf(team).length > 0) scheduleDocFlush(team)
       if (pendingReportsOf(team).length === 0) continue
       if (deliveryTimers.has(team.id) || retryTimers.has(team.id)) continue
       scheduleDelivery(team, false)
@@ -1188,6 +1206,8 @@ export async function apply(ctx, config) {
       retryTimers.clear()
       for (const timer of outboxTimers.values()) clearTimeout(timer)
       outboxTimers.clear()
+      for (const timer of docTimers.values()) clearTimeout(timer)
+      docTimers.clear()
       for (const timer of noticeTimers.values()) clearTimeout(timer)
       noticeTimers.clear()
       for (const sessionId of [...watchers.keys()]) stopWatch(sessionId)
@@ -1234,6 +1254,7 @@ export async function apply(ctx, config) {
     if (report.state === 'done') {
       task.state = 'awaiting-acceptance'
       task.awaitingSince = Date.now()
+      enqueueDocTicket(team, task)
     }
   }
 
@@ -1366,6 +1387,7 @@ export async function apply(ctx, config) {
           urgency: admitted.urgency,
           requestedUrgency: requested,
           urgencyReason: reason,
+          docsRequired: task.docs === true,
           degraded: admitted.degraded,
           degradedReason: admitted.reason,
           sentAt: 0,
@@ -1504,6 +1526,95 @@ export async function apply(ctx, config) {
     } catch {
       return 0
     }
+  }
+
+  // ---- 文档工单 ----
+
+  /** 该团队未完成的文档工单。 */
+  const pendingDocTicketsOf = team => docTickets.filter(ticket => ticket.teamId === team.id && ticket.status !== 'done')
+
+  /** 一个任务对应的文档工单。 */
+  const docTicketForTask = task => docTickets.find(ticket => ticket.taskIds.includes(task.id)) ?? null
+
+  /** 任务进入待验收且需要文档时生成/合并一张工单。 */
+  function enqueueDocTicket(team, task) {
+    if (task.docsRequired !== true) return null
+    if (docTicketForTask(task) !== null) return null
+    const open = docTickets.find(ticket => ticket.teamId === team.id
+      && ticket.status === 'pending'
+      && Number(ticket.sentAt ?? 0) === 0
+      && ticket.taskIds.length < 20)
+    if (open !== undefined) {
+      open.taskIds.push(task.id)
+      scheduleLedgerSave()
+      return open
+    }
+    const ticket = {
+      id: `doc-${Date.now()}-${++docSeq}`,
+      teamId: team.id,
+      taskIds: [task.id],
+      status: 'pending',
+      createdAt: Date.now(),
+      sentAt: 0,
+      completedAt: 0,
+      completedBy: '',
+      summary: '',
+      paths: [],
+    }
+    docTickets.push(ticket)
+    if (docTickets.length > MAX_DOC_TICKETS) docTickets.splice(0, docTickets.length - MAX_DOC_TICKETS)
+    scheduleLedgerSave()
+    scheduleDocFlush(team)
+    return ticket
+  }
+
+  /** 把待处理工单合并成一条消息发给文档角色（空闲才发）。 */
+  async function flushDocTickets(team) {
+    if (team.docOwner === '') return 0
+    const pending = docTickets.filter(ticket => ticket.teamId === team.id
+      && ticket.status === 'pending'
+      && Number(ticket.sentAt ?? 0) === 0)
+    if (pending.length === 0) return 0
+    if (!(await sessionIdle(team.docOwner))) return 0
+    const lines = [
+      `[文档工单] 团队「${team.name}」有 ${pending.length} 张文档工单需要更新。`,
+      '素材在下面；更新完用 team_doc 登记（ticketId + 改了哪些文件 + 一句话结论）。',
+      '',
+    ]
+    for (const ticket of pending) {
+      lines.push(`工单 ${ticket.id}`)
+      for (const taskId of ticket.taskIds) {
+        const task = assignments.find(candidate => candidate.id === taskId)
+        if (task === undefined) continue
+        lines.push(`- ${task.id} · ${task.name} · ${task.summary === '' ? task.subject : task.summary}`)
+        if (task.evidence !== '') lines.push(`  证据：${oneLine(task.evidence, 200)}`)
+        const changed = Array.isArray(task.changed) ? task.changed : []
+        if (changed.length > 0) lines.push(`  改动：${changed.join('、')}`)
+      }
+      lines.push('')
+    }
+    try {
+      await promptSession(team.docOwner, lines.join('\n'), 'queue', idleSignal())
+    } catch (error) {
+      console.error('[dsh-session-team] doc flush failed:', error)
+      return 0
+    }
+    const sentAt = Date.now()
+    for (const ticket of pending) ticket.sentAt = sentAt
+    scheduleLedgerSave()
+    return pending.length
+  }
+
+  /** 合并窗口内只排一次文档工单下发。 */
+  function scheduleDocFlush(team) {
+    const key = `doc:${team.id}`
+    if (docTimers.has(key)) return
+    const timer = setTimeout(() => {
+      docTimers.delete(key)
+      flushDocTickets(team).catch(() => { /* 下次巡检再试 */ })
+    }, Math.max(0, config.outboxDebounceMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    docTimers.set(key, timer)
   }
 
   /** 恢复未完成任务。 */
@@ -1830,6 +1941,7 @@ export async function apply(ctx, config) {
                   description: 'stop = interrupt the member now; correction = jump ahead of queued work; normal/defer = queued in arrival order.',
                 },
                 reason: { type: 'string', description: 'Required for stop/correction: why this cannot wait.' },
+                docs: { type: 'boolean', default: false, description: 'Mark the task as requiring a documentation update before it can be accepted.' },
               },
             },
           },
@@ -2148,6 +2260,7 @@ export async function apply(ctx, config) {
           taskIds: { type: 'array', items: { type: 'string' }, description: 'Task ids to accept (see team_roster / the board).' },
           member: { type: 'string', description: 'Accept every awaiting-acceptance task of this member instead.' },
           dry_run: { type: 'boolean', default: false, description: 'Only report what would be accepted.' },
+          force: { type: 'boolean', default: false, description: 'Accept even when the documentation ticket is still pending.' },
         },
       },
       output: {
@@ -2193,6 +2306,15 @@ export async function apply(ctx, config) {
         const targets = assignments.filter(task => task.teamId === team.id
           && task.state === 'awaiting-acceptance'
           && (ids.length > 0 ? ids.includes(task.id) : only === '' ? true : task.sessionId === only))
+        // 文档口：需要文档的任务必须等工单完成（force 可覆盖并留痕）。
+        if (args.force !== true && args.dry_run !== true) {
+          const blocked = targets.filter(task => task.docsRequired === true
+            && (docTicketForTask(task) === null || docTicketForTask(task).status !== 'done'))
+          if (blocked.length > 0) {
+            throw new Error(`还有 ${blocked.length} 个任务缺文档（工单未完成）：${blocked.map(task => task.id).join(', ')}。`
+              + '让文档角色先用 team_doc 完成工单，或用 force: true 强制通过。')
+          }
+        }
         const results = []
         let accepted = 0
         for (const task of targets) {
@@ -2304,6 +2426,96 @@ export async function apply(ctx, config) {
         return { results, rejected }
       },
     }, 'session-team: tool team_reject', leadOnly)
+
+    register({
+      name: 'team_doc',
+      description: 'Documentation owner tool: list pending doc tickets, or complete one after updating the docs.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          action: { type: 'string', enum: ['list', 'complete'], description: 'list pending tickets, or complete one.' },
+          ticketId: { type: 'string', description: 'Ticket id to complete (from list, or from the doc ticket message).' },
+          summary: { type: 'string', description: 'One line describing what the documentation now says.' },
+          paths: { type: 'array', items: { type: 'string' }, description: 'Documentation files you updated.' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['tickets'],
+          properties: {
+            tickets: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['id', 'taskIds', 'sent', 'createdAt'],
+                properties: {
+                  id: { type: 'string' },
+                  taskIds: { type: 'array', items: { type: 'string' } },
+                  sent: { type: 'boolean' },
+                  createdAt: { type: 'string' },
+                  summary: { type: 'string' },
+                  paths: { type: 'array', items: { type: 'string' } },
+                },
+              },
+            },
+            completed: { type: 'string' },
+            remaining: { type: 'integer' },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.tickets.length === 0
+            ? `No pending doc tickets. ${value.remaining === undefined ? '' : `${value.remaining} remaining.`}`
+            : value.tickets.map(ticket => `${ticket.id} · ${ticket.taskIds.length} task(s): ${ticket.taskIds.join(', ')}`).join('\n'),
+        }],
+      },
+      async execute(args, exec) {
+        const team = requireTeam(exec.agent?.id, 'team_doc')
+        if (team.docOwner === '' || exec.agent.id !== team.docOwner) throw new Error('team_doc 只对文档角色开放')
+        if (args.action === 'list') {
+          const pending = pendingDocTicketsOf(team)
+          return {
+            tickets: pending.map(ticket => ({
+              id: ticket.id,
+              taskIds: ticket.taskIds,
+              sent: Number(ticket.sentAt ?? 0) > 0,
+              createdAt: new Date(Number(ticket.createdAt) || 0).toISOString(),
+              summary: ticket.summary ?? '',
+              paths: Array.isArray(ticket.paths) ? ticket.paths : [],
+            })),
+            completed: '',
+            remaining: pending.length,
+          }
+        }
+        const ticketId = String(args.ticketId ?? '').trim()
+        if (ticketId === '') throw new Error('complete 需要 ticketId')
+        const ticket = docTickets.find(candidate => candidate.id === ticketId && candidate.teamId === team.id)
+        if (ticket === undefined) throw new Error(`没有这张工单：${ticketId}`)
+        if (ticket.status === 'done') throw new Error('这张工单已经完成')
+        const summary = String(args.summary ?? '').trim()
+        if (summary === '') throw new Error('summary 不能为空：一句话说明文档现在写了什么')
+        ticket.status = 'done'
+        ticket.completedAt = Date.now()
+        ticket.completedBy = exec.agent.id
+        ticket.summary = summary
+        ticket.paths = (Array.isArray(args.paths) ? args.paths : []).map(item => String(item ?? '').trim()).filter(item => item !== '').slice(0, 20)
+        scheduleLedgerSave()
+        return {
+          tickets: [],
+          completed: ticket.id,
+          remaining: pendingDocTicketsOf(team).length,
+        }
+      },
+    }, 'session-team: tool team_doc', ({ agent }) => {
+      if (agent === undefined) return false
+      const team = teamForAgent(agent.id)
+      return team !== null && team.docOwner !== '' && team.docOwner === agent.id
+    })
 
     register({
       name: 'team_models',
@@ -2569,6 +2781,10 @@ export async function apply(ctx, config) {
               degraded: task.degraded === true,
               degradedReason: task.degradedReason ?? '',
               sentAt: Number(task.sentAt ?? 0),
+              docsRequired: task.docsRequired === true,
+              docStatus: task.docsRequired !== true
+                ? 'none'
+                : (ticket => ticket === null ? 'missing' : ticket.status === 'done' ? 'done' : 'pending')(docTicketForTask(task)),
               awaitingSince: Number(task.awaitingSince ?? 0),
               rejectReason: task.rejectReason ?? '',
               state: task.state,
@@ -2588,6 +2804,8 @@ export async function apply(ctx, config) {
           openTasks: teamTasks.filter(isOpenTask).length,
           awaitingAcceptance: teamTasks.filter(task => task.state === 'awaiting-acceptance').length,
           outboxQueued: teamTasks.filter(task => task.state === 'queued').length,
+          docOwner: team.docOwner,
+          docPending: pendingDocTicketsOf(team).length,
           taskTotal: teamTasks.length,
           tasks,
           pendingReports: pendingReportsOf(team).length,
@@ -2809,6 +3027,17 @@ export async function apply(ctx, config) {
               queueRosterNotice(team, batchHeadline(effective), effective.map(change => change.sessionId))
             }
             return { changed: true, updated: effective.length, changes }
+          }
+          case 'set-doc-owner': {
+            const team = targetTeam(body)
+            const sessionId = String(body.sessionId ?? '').trim()
+            if (sessionId !== '' && !team.members.some(member => member.sessionId === sessionId)) {
+              throw new Error('该会话不在团队里')
+            }
+            team.docOwner = sessionId
+            scheduleTeamsSave()
+            if (sessionId !== '' && pendingDocTicketsOf(team).length > 0) scheduleDocFlush(team)
+            return { changed: true, docOwner: team.docOwner }
           }
           case 'set-notify-mode': {
             const team = targetTeam(body)
@@ -3114,6 +3343,7 @@ export async function apply(ctx, config) {
           case 'remove-member':
           case 'set-lead':
           case 'set-notify-mode':
+          case 'set-doc-owner':
             return { ok: true, ...(await rosterAction(targetTeam(body), body)) }
           default:
             throw new Error(`未知操作 ${body.kind}`)

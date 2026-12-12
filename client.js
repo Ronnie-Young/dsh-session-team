@@ -213,6 +213,14 @@ window.__ModuleLoader__.load({
       urgencyDefer: '延后',
       degradedTo: '已降级',
       queuedCount: '出站排队',
+      docOwner: '文档角色',
+      docPending: '文档待更新',
+      docNone: '未设置',
+      docSet: '设为文档角色',
+      docClear: '清除文档角色',
+      docStatusPending: '文档待更新',
+      docStatusDone: '文档已更新',
+      docRequired: '需要文档',
       taskStale: '待恢复',
       taskDone: '已完成',
       taskAwaiting: '待验收',
@@ -428,6 +436,14 @@ window.__ModuleLoader__.load({
       urgencyDefer: 'Defer',
       degradedTo: 'degraded',
       queuedCount: 'Outbox',
+      docOwner: 'Doc owner',
+      docPending: 'Docs pending',
+      docNone: 'Not set',
+      docSet: 'Set as doc owner',
+      docClear: 'Clear doc owner',
+      docStatusPending: 'Docs pending',
+      docStatusDone: 'Docs updated',
+      docRequired: 'Docs required',
       taskStale: 'Needs recovery',
       taskDone: 'Done',
       taskBlocked: 'Blocked',
@@ -684,6 +700,8 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-task-doc{margin-top:2px;font-size:11.5px;color:var(--dsw-alias-state-warn-primary,#b45309)}
+.stm-task-doc-done{color:var(--dsw-alias-state-success-primary,#15803d)}
 .stm-task-urgency{margin-top:2px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-state-error-primary,#dc2626)}
 .stm-task-urgency-correction{color:var(--dsw-alias-state-warn-primary,#b45309)}
 .stm-task-evidence{margin-top:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);word-break:break-word}
@@ -1583,6 +1601,21 @@ window.__ModuleLoader__.load({
               member.lead
                 ? h('span', { className: 'stm-chip stm-chip-lead' }, t('lead'))
                 : h(Button, { ghost: true, onClick: setLead, disabled: busy !== '' }, t('setLead')),
+              member.sessionId === (state?.team?.docOwner ?? '')
+                ? h('span', { className: 'stm-chip' }, t('docOwner'))
+                : h(Button, {
+                  ghost: true,
+                  disabled: busy !== '',
+                  onClick: () => {
+                    setBusy('doc')
+                    act(withTeam(state, { kind: 'set-doc-owner', sessionId: member.sessionId })).then(result => {
+                      setBusy('')
+                      if (result.ok === false) onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+                      else onNotice(t('saveDone'))
+                      onClose()
+                    })
+                  }
+                }, t('docSet')),
               h(Button, { ghost: true, onClick: remove, disabled: busy !== '' }, t('remove'))
             ),
             h('div', { className: 'stm-inline', style: { gap: '6px' } },
@@ -2252,6 +2285,10 @@ window.__ModuleLoader__.load({
                       h('span', null, t('taskDispatchedAt', { time: new Date(task.dispatchedAt).toLocaleTimeString('zh-CN', { hour12: false }) })),
                       task.resumeCount > 0 ? h('span', null, t('taskResumed', { n: task.resumeCount })) : null
                     ),
+                    task.docStatus !== undefined && task.docStatus !== 'none'
+                      ? h('div', { className: `stm-task-doc stm-task-doc-${task.docStatus}` },
+                        `${t('docStatus' + (task.docStatus === 'done' ? 'Done' : 'Pending'))}`)
+                      : null,
                     task.urgency !== undefined && task.urgency !== 'normal'
                       ? h('div', { className: `stm-task-urgency stm-task-urgency-${task.urgency}` },
                         `${t('urgencyLabel')}：${t(`urgency${task.urgency[0].toUpperCase()}${task.urgency.slice(1)}`)}`
@@ -3163,6 +3200,9 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stm-topbar-meta' },
                 h('span', { className: 'stm-meta-chip' }, `${t('members')} ${team.members.length}`),
                 h('span', { className: 'stm-meta-chip stm-meta-tasks' }, `${t('openTasks')} ${openTaskCount}`),
+                Number(team.docPending ?? 0) > 0
+                  ? h('span', { className: 'stm-meta-chip' }, `${t('docPending')} ${team.docPending}`)
+                  : null,
                 Number(team.outboxQueued ?? 0) > 0
                   ? h('span', { className: 'stm-meta-chip' }, `${t('queuedCount')} ${team.outboxQueued}`)
                   : null,
@@ -3199,6 +3239,12 @@ window.__ModuleLoader__.load({
                     }
                   },
                   { label: t('batchEdit'), onClick: () => setBatchOpen(true) },
+                  team.docOwner === ''
+                    ? null
+                    : {
+                      label: `${t('docClear')}（${(team.members.find(member => member.sessionId === team.docOwner) ?? {}).name ?? '?'}）`,
+                      onClick: () => run({ kind: 'set-doc-owner', sessionId: '' }, t('saveDone'))
+                    },
                   { label: t('addMember'), onClick: () => setAddOpen(true) },
                   {
                     label: team.notifyMode === 'auto'
