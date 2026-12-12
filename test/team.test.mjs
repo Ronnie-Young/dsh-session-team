@@ -1311,6 +1311,115 @@ test('兜底巡检：重启后没有任何事件也会把积压投出去', async
   await rm(dir, { recursive: true, force: true })
 })
 
+test('一次派活给同一成员的多个任务会合并成一条消息', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const result = await h.tool('team_dispatch').execute({
+    tasks: [
+      { target: 'backend', text: '任务一：接口' },
+      { target: 'backend', text: '任务二：文档' },
+      { target: 'backend', text: '任务三：测试' },
+    ],
+  }, h.exec('session-lead'))
+  assert.equal(result.results.length, 3)
+  assert.equal(h.prompts.length, 1, '三条任务合并成一条消息')
+  const text = h.prompts[0].content[0].text
+  assert.match(text, /本次共 3 个任务/)
+  assert.match(text, /任务一/)
+  assert.match(text, /任务三/)
+  const ids = result.results.map(item => item.taskId)
+  for (const id of ids) assert.match(text, new RegExp(id))
+})
+
+test('stop 叫停会立刻打断，并带原因；缺 reason 被拒', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const rejected = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '停', urgency: 'stop' }],
+  }, h.exec('session-lead'))
+  assert.equal(rejected.results[0].ok, false, '缺 reason 的任务被拒')
+  assert.match(rejected.results[0].error, /reason/)
+  assert.equal(h.prompts.length, 0)
+  const result = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '接口签名错了，先停', urgency: 'stop', reason: '签名错误会导致全队白做' }],
+  }, h.exec('session-lead'))
+  assert.equal(result.results[0].urgency, 'stop')
+  assert.equal(h.prompts.length, 1)
+  assert.equal(h.prompts[0].mode, 'steer', '叫停必须插入当前回合')
+  const text = h.prompts[0].content[0].text
+  assert.match(text, /叫停/)
+  assert.match(text, /接口签名错了/)
+})
+
+test('叫停超出预算会降级为修正（不丢失、不打断）', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, stopBudgetPerMember: 1 })
+  await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '停一', urgency: 'stop', reason: 'r1' }],
+  }, h.exec('session-lead'))
+  const second = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '停二', urgency: 'stop', reason: 'r2' }],
+  }, h.exec('session-lead'))
+  assert.equal(second.results[0].urgency, 'correction', '预算用完降级')
+  assert.equal(second.results[0].degraded, true)
+  const steerCount = h.prompts.filter(message => message.mode === 'steer').length
+  assert.equal(steerCount, 1, '只有第一次真正打断')
+})
+
+test('成员忙碌时任务留在出站队列，空闲后按紧急度合并下发', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0, retryDelayMs: 30 })
+  h.setStatus('session-a', { active: true, running: true })
+  await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '常规任务', urgency: 'normal' }],
+  }, h.exec('session-lead'))
+  await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '修正任务', urgency: 'correction', reason: '变量名不一致' }],
+  }, h.exec('session-lead'))
+  await tick(20)
+  assert.equal(h.prompts.length, 0, '成员运行中不下发')
+
+  let state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.outboxQueued, 2, '两条都在出站队列')
+
+  h.setStatus('session-a', { active: true, running: false })
+  h.emit('agent/status', { agent: { id: 'session-a' }, status: 'idle' })
+  await tick(40)
+  assert.equal(h.prompts.length, 1, '空闲后合并成一条')
+  const text = h.prompts[0].content[0].text
+  assert.ok(text.indexOf('修正任务') < text.indexOf('常规任务'), '修正排在常规之前')
+  state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.outboxQueued, 0)
+})
+
+test('blocked 汇报会绕过常规冷却立刻唤醒 Lead', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: true, digestDebounceMs: 0, minPushIntervalMs: 3_600_000, urgentWakePerHour: 4 })
+  h.setStatus('session-lead', { active: true, running: false })
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'done', summary: '完成', evidence: 'npm test: 1/1'
+  }, h.exec('session-a'))
+  h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
+  await tick(20)
+  assert.equal(h.prompts.length, 1)
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'blocked', summary: '卡住了', evidence: 'error: build failed'
+  }, h.exec('session-b'))
+  h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
+  await tick(20)
+  assert.equal(h.prompts.length, 2, 'blocked 不受 60 秒冷却限制')
+  assert.match(h.prompts[1].content[0].text, /卡住了/)
+})
+
+test('摘要按 blocked > done 排序', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, maxReportsPerDigest: 5 })
+  h.setStatus('session-lead', { active: true, running: false })
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'done', summary: '完成项', evidence: 'x'
+  }, h.exec('session-a'))
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'blocked', summary: '阻塞项', evidence: 'y'
+  }, h.exec('session-b'))
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
+  const text = h.prompts.at(-1).content[0].text
+  assert.ok(text.indexOf('阻塞项') < text.indexOf('完成项'), '卡住的排前面')
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {

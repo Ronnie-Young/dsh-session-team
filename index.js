@@ -75,6 +75,12 @@ export const Config = Schema.object({
   maxPushesPerHour: Schema.number().default(12).description('每个预算窗口内最多唤醒 Lead 的次数；0 表示不限。'),
   pushWindowMs: Schema.number().default(3_600_000).description('唤醒预算的窗口长度（毫秒），默认一小时。'),
   retryDelayMs: Schema.number().default(60_000).description('被预算/冷却/Lead 忙碌挡下后多久重试投递（毫秒）。'),
+  maxTasksPerMessage: Schema.number().default(8).description('一条派活消息里最多合并几张任务卡。'),
+  outboxDebounceMs: Schema.number().default(500).description('出站队列合并窗口（毫秒）。'),
+  stopBudgetPerMember: Schema.number().default(2).description('每人每小时最多几次叫停（stop）；超出降级为修正。'),
+  stopBudgetTeam: Schema.number().default(4).description('全队每小时最多几次叫停。'),
+  correctionBudgetPerMember: Schema.number().default(6).description('每人每小时最多几次高优先修正（correction）；超出降级为常规。'),
+  urgentWakePerHour: Schema.number().default(4).description('每小时允许因为 blocked/需决策 立刻唤醒 Lead 的次数（不受常规冷却限制）。'),
   sweepIntervalMs: Schema.number().default(60_000).description('兜底巡检间隔：定期检查有积压的团队并投递，防止漏事件导致永久卡住；0 表示关闭。'),
   minPushIntervalMs: Schema.number().default(60_000).description('两次唤醒 Lead 之间的最小间隔（毫秒）。'),
   requireEvidence: Schema.boolean().default(true).description('team_report 是否强制填写 evidence（命令/测试结果/commit）。'),
@@ -173,6 +179,10 @@ export async function apply(ctx, config) {
   const pushLog = new Map()
   let lastFlush = null
   let sweepTimer = null
+  const stopLog = new Map()
+  const correctionLog = new Map()
+  const urgentWakeLog = new Map()
+  const outboxTimers = new Map()
   const noticeTimers = new Map()
   let delivering = false
   let noticeDelivering = false
@@ -455,6 +465,14 @@ export async function apply(ctx, config) {
   }
 
   /** 某个团队的 Lead 是否活着且空闲。 */
+  /** 会话是否空闲；未知状态按空闲处理（交给 DSH 队列兜底）。 */
+  async function sessionIdle(sessionId) {
+    const summaries = await sessionSummaries()
+    const summary = summaries?.get(sessionId)
+    if (summary === undefined) return true
+    return summary.agentAvailable === true && summary.running !== true
+  }
+
   async function leadIsIdle(team) {
     if (team === null || team.lead === '') return false
     const summaries = await sessionSummaries()
@@ -874,7 +892,14 @@ export async function apply(ctx, config) {
     || PUSHABLE_STATES.has(report.state)
     || report.needsDecision === true
   const pendingReportsOf = team => reports.filter(report => !report.delivered && report.teamId === team.id && isPushableReport(report))
-  const sortByOrder = (a, b) => a.stage - b.stage || a.seq - b.seq
+  const REPORT_RANK = { blocked: 0, done: 1 }
+  /** 汇报投递顺序：卡住的优先，其次需决策，最后已完成；同级按到达顺序。 */
+  const sortByOrder = (a, b) => {
+    const rank = report => (report.state === 'blocked'
+      ? 0
+      : report.needsDecision === true ? 1 : REPORT_RANK[report.state] ?? 2)
+    return rank(a) - rank(b) || a.stage - b.stage || a.seq - b.seq
+  }
 
   /** 汇总摘要文本。 */
   /**
@@ -937,7 +962,17 @@ export async function apply(ctx, config) {
       lastFlush = { reason: 'lead-busy', at: new Date().toISOString() }
       return { delivered: 0, reason: 'lead-busy' }
     }
-    const budget = pushAllowed(team, force)
+    const hasUrgent = pending.some(report => report.state === 'blocked' || report.needsDecision === true)
+    let urgent = false
+    if (hasUrgent && config.urgentWakePerHour > 0) {
+      const key = `urgent:${team.id}`
+      const used = countWithin(urgentWakeLog, key).length
+      if (used < config.urgentWakePerHour) {
+        urgent = true
+        urgentWakeLog.set(key, [...(urgentWakeLog.get(key) ?? []), Date.now()].slice(-50))
+      }
+    }
+    const budget = pushAllowed(team, force || urgent)
     if (budget.ok !== true) {
       lastFlush = { reason: budget.reason, at: new Date().toISOString(), waitMs: budget.waitMs ?? 0 }
       return { delivered: 0, reason: budget.reason, waitMs: budget.waitMs ?? 0 }
@@ -977,6 +1012,7 @@ export async function apply(ctx, config) {
   /** 兜底巡检：定期把有积压的团队再试一次，防止「没新事件就永远不投递」。 */
   function sweepPending() {
     for (const team of teams) {
+      if (outboxOf(team, '').length > 0) scheduleOutboxFlush(team)
       if (pendingReportsOf(team).length === 0) continue
       if (deliveryTimers.has(team.id) || retryTimers.has(team.id)) continue
       scheduleDelivery(team, false)
@@ -1112,6 +1148,12 @@ export async function apply(ctx, config) {
       const owner = teams.find(candidate => candidate.lead !== agentId
         && candidate.members.some(member => member.sessionId === agentId))
       if (owner !== undefined) {
+        const member = owner.members.find(candidate => candidate.sessionId === agentId)
+        if (member !== undefined && outboxOf(owner, agentId).length > 0) {
+          flushOneOutbox(owner, member).catch(error => {
+            console.error('[dsh-session-team] outbox flush failed:', error)
+          })
+        }
         nudgeUnreported(owner, agentId).catch(error => {
           console.error('[dsh-session-team] nudge failed:', error)
         })
@@ -1144,6 +1186,8 @@ export async function apply(ctx, config) {
       deliveryTimers.clear()
       for (const timer of retryTimers.values()) clearTimeout(timer)
       retryTimers.clear()
+      for (const timer of outboxTimers.values()) clearTimeout(timer)
+      outboxTimers.clear()
       for (const timer of noticeTimers.values()) clearTimeout(timer)
       noticeTimers.clear()
       for (const sessionId of [...watchers.keys()]) stopWatch(sessionId)
@@ -1208,19 +1252,87 @@ export async function apply(ctx, config) {
     return team.members.filter(member => member.name.toLowerCase() === lowered)
   }
 
-  /** 派活消息正文：带上任务编号与汇报格式要求。 */
-  function dispatchText(team, member, taskText, taskId) {
+  /** 紧急度：stop 叫停（打断）/ correction 修正 / normal 常规 / defer 延后。 */
+  const URGENCY_RANK = { stop: 0, correction: 1, normal: 2, defer: 3 }
+  const URGENCY_LABEL = { stop: '叫停', correction: '修正', normal: '常规', defer: '延后' }
+
+  /** 把任意输入规整成合法紧急度。 */
+  function normalizeUrgency(value) {
+    return URGENCY_RANK[value] === undefined ? 'normal' : value
+  }
+
+  /** 预算窗口内的调用次数。 */
+  function countWithin(log, key) {
+    const windowMs = Math.max(1, config.pushWindowMs)
+    const list = (log.get(key) ?? []).filter(at => Date.now() - at < windowMs)
+    log.set(key, list)
+    return list
+  }
+
+  /** 判定一次叫停/修正是否还有预算，超出则降级。 */
+  function admitUrgency(team, member, urgency) {
+    if (urgency !== 'stop' && urgency !== 'correction') {
+      return { urgency, degraded: false, reason: '' }
+    }
+    const memberKey = `${team.id}:${member.sessionId}`
+    if (urgency === 'stop') {
+      const memberLimit = Math.max(0, config.stopBudgetPerMember)
+      const teamLimit = Math.max(0, config.stopBudgetTeam)
+      if (memberLimit > 0 && countWithin(stopLog, memberKey).length >= memberLimit) {
+        return { urgency: 'correction', degraded: true, reason: '该成员本小时叫停预算已用完，已降级为修正' }
+      }
+      if (teamLimit > 0 && countWithin(stopLog, team.id).length >= teamLimit) {
+        return { urgency: 'correction', degraded: true, reason: '全队本小时叫停预算已用完，已降级为修正' }
+      }
+      return { urgency, degraded: false, reason: '' }
+    }
+    const limit = Math.max(0, config.correctionBudgetPerMember)
+    if (limit > 0 && countWithin(correctionLog, memberKey).length >= limit) {
+      return { urgency: 'normal', degraded: true, reason: '该成员本小时修正预算已用完，已降级为常规排队' }
+    }
+    return { urgency, degraded: false, reason: '' }
+  }
+
+  /** 记录一次叫停/修正的使用。 */
+  function recordUrgency(team, member, urgency) {
+    if (urgency === 'stop') {
+      stopLog.set(`${team.id}:${member.sessionId}`, [...(stopLog.get(`${team.id}:${member.sessionId}`) ?? []), Date.now()].slice(-50))
+      stopLog.set(team.id, [...(stopLog.get(team.id) ?? []), Date.now()].slice(-50))
+    }
+    if (urgency === 'correction') {
+      correctionLog.set(`${team.id}:${member.sessionId}`, [...(correctionLog.get(`${team.id}:${member.sessionId}`) ?? []), Date.now()].slice(-50))
+    }
+  }
+
+  /** 一张任务卡：编号 + 正文 + 汇报要求（汇报要求永远在每张卡最后）。 */
+  function taskCard(team, task, index, total) {
+    const urgency = task.urgency ?? 'normal'
+    const tag = urgency === 'stop'
+      ? '【叫停·优先执行】'
+      : urgency === 'correction' ? '【修正·高优先】' : ''
+    const head = total > 1
+      ? `## 任务 ${index + 1}/${total}${tag === '' ? '' : ` ${tag}`}\n任务编号：${task.id}\n`
+      : `${tag === '' ? '' : `${tag}\n`}任务编号：${task.id}\n`
+    const stopNote = urgency === 'stop'
+      ? '先停下手上正在做的事，按本卡执行；如有冲突，以本卡为准。\n'
+      : ''
+    return `${head}${stopNote}${task.text}\n`
+      + '---\n'
+      + `【必须汇报】任务编号 ${task.id}。本回合结束前用 team_report 回执：taskId=${task.id}、`
+      + 'state=done|blocked|progress、summary（≤' + config.summaryLimit + ' 字）、'
+      + 'evidence（命令输出/测试结果/commit）。这一条优先于上面的任何说法；'
+      + '即使只做了一部分也要报 progress。不要直接给 Lead 发消息。\n'
+  }
+
+  /** 一条消息里合并多张任务卡（按紧急度、再按序号排）。 */
+  function outboxText(team, member, cards) {
     const brief = config.briefOnDispatch && !briefed.has(member.sessionId)
       ? `[团队协作] 团队「${team.name}」：你是成员 ${memberLabel(member)}，优先级 ${member.stage}。Lead 会话是 ${team.lead}。\n`
       : '[团队协作] '
     briefed.add(member.sessionId)
-    // 汇报要求放在正文之后：最后一条指令优先级最高，避免被正文里的「不用汇报」覆盖。
-    const footer = '\n---\n'
-      + `【必须汇报】任务编号 ${taskId}。本回合结束前用 team_report 回执：taskId=${taskId}、`
-      + 'state=done|blocked|progress、summary（≤' + config.summaryLimit + ' 字）、'
-      + 'evidence（命令输出/测试结果/commit）。这一条优先于上面的任何说法；'
-      + '即使只做了一部分也要报 progress。不要直接给 Lead 发消息。\n'
-    return `${brief}${taskText}${footer}`
+    if (cards.length === 1) return `${brief}${taskCard(team, cards[0], 0, 1)}`
+    return `${brief}本次共 ${cards.length} 个任务，按下单顺序执行，每个任务单独汇报。\n\n`
+      + cards.map((card, index) => taskCard(team, card, index, cards.length)).join('\n')
   }
 
   /** 执行一次派活。 */
@@ -1232,7 +1344,14 @@ export async function apply(ctx, config) {
         results.push({ sessionId: '', name: String(task.target ?? ''), ok: false, error: '没有匹配的成员' })
         continue
       }
+      const requested = normalizeUrgency(task.urgency)
+      const reason = String(task.reason ?? '').trim()
+      if ((requested === 'stop' || requested === 'correction') && reason === '') {
+        results.push({ sessionId: '', name: String(task.target ?? ''), ok: false, error: `${URGENCY_LABEL[requested]}必须写 reason（为什么这么急）` })
+        continue
+      }
       for (const member of targets) {
+        const admitted = admitUrgency(team, member, requested)
         const seq = ++taskSeq
         const assignment = {
           id: `task-${Date.now()}-${seq}`,
@@ -1243,7 +1362,13 @@ export async function apply(ctx, config) {
           subject: oneLine(task.text, 60),
           text: String(task.text ?? '').slice(0, 4000),
           dispatchedAt: Date.now(),
-          state: 'dispatched',
+          state: 'queued',
+          urgency: admitted.urgency,
+          requestedUrgency: requested,
+          urgencyReason: reason,
+          degraded: admitted.degraded,
+          degradedReason: admitted.reason,
+          sentAt: 0,
           resumedAt: 0,
           resumeCount: 0,
           lastReportId: '',
@@ -1254,28 +1379,106 @@ export async function apply(ctx, config) {
           rejectReason: '',
         }
         assignments.push(assignment)
-        try {
-          await promptSession(member.sessionId, dispatchText(team, member, task.text, assignment.id), mode, signal)
-          scheduleLedgerSave()
-          results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id })
-        } catch (error) {
-          assignment.state = 'undelivered'
-          scheduleLedgerSave()
-          results.push({
-            sessionId: member.sessionId,
-            name: member.name,
-            ok: false,
-            error: error instanceof Error ? error.message : String(error),
-            taskId: assignment.id,
-          })
+        // 叫停：绕过队列，立刻打断当前回合。
+        if (admitted.urgency === 'stop') {
+          recordUrgency(team, member, 'stop')
+          try {
+            await promptSession(member.sessionId, outboxText(team, member, [assignment]), 'steer', signal)
+            assignment.state = 'dispatched'
+            assignment.sentAt = Date.now()
+            scheduleLedgerSave()
+            results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id, urgency: assignment.urgency, degraded: admitted.degraded })
+          } catch (error) {
+            assignment.state = 'outbox'
+            scheduleLedgerSave()
+            results.push({
+              sessionId: member.sessionId, name: member.name, ok: false, taskId: assignment.id,
+              urgency: assignment.urgency, degraded: admitted.degraded,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+          continue
         }
+        if (admitted.urgency === 'correction') recordUrgency(team, member, 'correction')
+        scheduleLedgerSave()
+        results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id, urgency: assignment.urgency, degraded: admitted.degraded })
       }
     }
+    // 立刻尝试一次：成员空闲就把本次派活合并成一条发出去；忙则留下等空闲/巡检。
+    await flushOutboxes(team)
+    if (outboxOf(team, '').length > 0) scheduleOutboxFlush(team)
     return results
   }
 
+  /** 出站队列里待发的任务（按紧急度、再按序号）。 */
+  function outboxOf(team, sessionId) {
+    return assignments
+      .filter(task => task.teamId === team.id
+        && (sessionId === '' || task.sessionId === sessionId)
+        && (task.state === 'queued' || task.state === 'outbox'))
+      .sort((a, b) => (URGENCY_RANK[a.urgency] ?? 2) - (URGENCY_RANK[b.urgency] ?? 2) || a.seq - b.seq)
+  }
+
+  /** 把某成员出站队列里的一批任务合并成一条消息发出去。 */
+  async function flushOneOutbox(team, member) {
+    const pending = outboxOf(team, member.sessionId)
+    if (pending.length === 0) return 0
+    if (!(await sessionIdle(member.sessionId))) return 0
+    const batch = pending.slice(0, Math.max(1, config.maxTasksPerMessage))
+    try {
+      await promptSession(member.sessionId, outboxText(team, member, batch), 'queue', idleSignal())
+    } catch (error) {
+      console.error('[dsh-session-team] outbox send failed:', error)
+      return 0
+    }
+    const sentAt = Date.now()
+    for (const task of batch) {
+      task.state = 'dispatched'
+      task.sentAt = sentAt
+      task.dispatchedAt = sentAt
+    }
+    scheduleLedgerSave()
+    return batch.length
+  }
+
+  /** 依次把团队里所有成员的出站队列发出去（每个成员最多一条消息）。 */
+  async function flushOutboxes(team) {
+    let sent = 0
+    for (const member of team.members) {
+      // Lead 也可以被派活（例如让它汇总），只是不参与常规成员队列。
+      sent += await flushOneOutbox(team, member)
+    }
+    if (outboxOf(team, '').length > 0) scheduleOutboxRetry(team)
+    return sent
+  }
+
+  /** 合并窗口内只排一次出站刷新。 */
+  function scheduleOutboxFlush(team) {
+    if (outboxTimers.has(team.id)) return
+    const timer = setTimeout(() => {
+      outboxTimers.delete(team.id)
+      flushOutboxes(team).catch(error => {
+        console.error('[dsh-session-team] outbox flush failed:', error)
+      })
+    }, Math.max(0, config.outboxDebounceMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    outboxTimers.set(team.id, timer)
+  }
+
+  /** 成员忙时延迟重试出站（兜底，和汇报投递同一套路）。 */
+  function scheduleOutboxRetry(team) {
+    const key = `outbox:${team.id}`
+    if (outboxTimers.has(key)) return
+    const timer = setTimeout(() => {
+      outboxTimers.delete(key)
+      flushOutboxes(team).catch(() => { /* 下次巡检再试 */ })
+    }, Math.max(5_000, config.retryDelayMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    outboxTimers.set(key, timer)
+  }
+
   /**
-   * 催报：成员回合结束后，若名下开放任务还没有本回合的汇报，就提醒它汇报一次。
+   * 催报：成员回合结束后，若名下已下发任务还没有回执，就提醒它汇报一次。
    * 每个任务只催一次，且不受 Lead 投递预算影响（这是成员侧的自愈）。
    */
   async function nudgeUnreported(team, sessionId) {
@@ -1604,7 +1807,7 @@ export async function apply(ctx, config) {
 
     register({
       name: 'team_dispatch',
-      description: 'Send work to team members. Tasks run as normal turns in their own sessions; `mode: queue` (default) waits for their current turn, `steer` joins it.',
+      description: 'Send work to team members. Tasks are merged per member into one message and delivered when that member is idle; `urgency: stop` interrupts immediately.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1620,6 +1823,13 @@ export async function apply(ctx, config) {
               properties: {
                 target: { type: 'string', description: 'Member name, session id, or "all" (every non-lead member).' },
                 text: { type: 'string', description: 'Complete instruction for that member.' },
+                urgency: {
+                  type: 'string',
+                  enum: ['normal', 'correction', 'stop', 'defer'],
+                  default: 'normal',
+                  description: 'stop = interrupt the member now; correction = jump ahead of queued work; normal/defer = queued in arrival order.',
+                },
+                reason: { type: 'string', description: 'Required for stop/correction: why this cannot wait.' },
               },
             },
           },
@@ -2353,6 +2563,12 @@ export async function apply(ctx, config) {
               summary: task.summary ?? '',
               evidence: task.evidence ?? '',
               needsDecision: task.needsDecision === true,
+              urgency: task.urgency ?? 'normal',
+              requestedUrgency: task.requestedUrgency ?? task.urgency ?? 'normal',
+              urgencyReason: task.urgencyReason ?? '',
+              degraded: task.degraded === true,
+              degradedReason: task.degradedReason ?? '',
+              sentAt: Number(task.sentAt ?? 0),
               awaitingSince: Number(task.awaitingSince ?? 0),
               rejectReason: task.rejectReason ?? '',
               state: task.state,
@@ -2371,6 +2587,7 @@ export async function apply(ctx, config) {
           members,
           openTasks: teamTasks.filter(isOpenTask).length,
           awaitingAcceptance: teamTasks.filter(task => task.state === 'awaiting-acceptance').length,
+          outboxQueued: teamTasks.filter(task => task.state === 'queued').length,
           taskTotal: teamTasks.length,
           tasks,
           pendingReports: pendingReportsOf(team).length,

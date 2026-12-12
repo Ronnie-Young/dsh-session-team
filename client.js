@@ -205,6 +205,14 @@ window.__ModuleLoader__.load({
       tasksOpen: '{n} 项未完成',
       noTasks: '还没有派发记录。',
       taskRunning: '进行中',
+      taskQueued: '排队中',
+      urgencyLabel: '紧急度',
+      urgencyStop: '叫停',
+      urgencyCorrection: '修正',
+      urgencyNormal: '常规',
+      urgencyDefer: '延后',
+      degradedTo: '已降级',
+      queuedCount: '出站排队',
       taskStale: '待恢复',
       taskDone: '已完成',
       taskAwaiting: '待验收',
@@ -412,6 +420,14 @@ window.__ModuleLoader__.load({
       tasksOpen: '{n} open',
       noTasks: 'No assignments yet.',
       taskRunning: 'Running',
+      taskQueued: 'Queued',
+      urgencyLabel: 'Urgency',
+      urgencyStop: 'Stop',
+      urgencyCorrection: 'Correction',
+      urgencyNormal: 'Normal',
+      urgencyDefer: 'Defer',
+      degradedTo: 'degraded',
+      queuedCount: 'Outbox',
       taskStale: 'Needs recovery',
       taskDone: 'Done',
       taskBlocked: 'Blocked',
@@ -668,6 +684,8 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-task-urgency{margin-top:2px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-state-error-primary,#dc2626)}
+.stm-task-urgency-correction{color:var(--dsw-alias-state-warn-primary,#b45309)}
 .stm-task-evidence{margin-top:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);word-break:break-word}
 .stm-meta-accept{color:var(--dsw-alias-state-warn-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 14%,transparent)}
 .stm-batch-head,.stm-batch-row{display:grid;grid-template-columns:1.4fr 1fr 90px;gap:8px;align-items:center}
@@ -2147,6 +2165,7 @@ window.__ModuleLoader__.load({
     }
 
     function taskStateOf(task) {
+      if (task.state === 'queued' || task.state === 'outbox') return { label: t('taskQueued'), kind: 'queued' }
       if (task.state === 'awaiting-acceptance') return { label: t('taskAwaiting'), kind: 'awaiting' }
       if (task.state === 'accepted') return { label: t('taskDone'), kind: 'done' }
       if (task.state === 'done') return { label: t('taskDone'), kind: 'done' }
@@ -2162,7 +2181,7 @@ window.__ModuleLoader__.load({
       const [visible, setVisible] = useState(10)
       const [open, setOpen] = useCollapse('tasks', true)
       const all = state?.team?.tasks ?? []
-      const openTasks = all.filter(task => ['dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'].includes(task.state))
+      const openTasks = all.filter(task => ['queued', 'outbox', 'dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'].includes(task.state))
       const list = tab === 'open' ? openTasks : all
       const total = Number(state?.team?.taskTotal ?? all.length)
       const ordered = list.slice().reverse()
@@ -2233,6 +2252,12 @@ window.__ModuleLoader__.load({
                       h('span', null, t('taskDispatchedAt', { time: new Date(task.dispatchedAt).toLocaleTimeString('zh-CN', { hour12: false }) })),
                       task.resumeCount > 0 ? h('span', null, t('taskResumed', { n: task.resumeCount })) : null
                     ),
+                    task.urgency !== undefined && task.urgency !== 'normal'
+                      ? h('div', { className: `stm-task-urgency stm-task-urgency-${task.urgency}` },
+                        `${t('urgencyLabel')}：${t(`urgency${task.urgency[0].toUpperCase()}${task.urgency.slice(1)}`)}`
+                        + (task.degraded === true ? `（${t('degradedTo')}）` : '')
+                        + (task.urgencyReason !== '' ? ` · ${task.urgencyReason}` : ''))
+                      : null,
                     task.evidence !== undefined && task.evidence !== ''
                       ? h('div', { className: 'stm-task-evidence' }, `${t('evidence')}：${task.evidence}`)
                       : null,
@@ -3138,6 +3163,9 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stm-topbar-meta' },
                 h('span', { className: 'stm-meta-chip' }, `${t('members')} ${team.members.length}`),
                 h('span', { className: 'stm-meta-chip stm-meta-tasks' }, `${t('openTasks')} ${openTaskCount}`),
+                Number(team.outboxQueued ?? 0) > 0
+                  ? h('span', { className: 'stm-meta-chip' }, `${t('queuedCount')} ${team.outboxQueued}`)
+                  : null,
                 Number(team.awaitingAcceptance ?? 0) > 0
                   ? h('span', { className: 'stm-meta-chip stm-meta-accept' }, `${t('awaitingAcceptance')} ${team.awaitingAcceptance}`)
                   : null,
