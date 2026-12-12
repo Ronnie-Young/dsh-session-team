@@ -221,6 +221,17 @@ window.__ModuleLoader__.load({
       docStatusPending: '文档待更新',
       docStatusDone: '文档已更新',
       docRequired: '需要文档',
+      bulkAccept: '全部通过',
+      bulkAcceptHint: '把该成员所有待验收任务一次性通过（会先校验文档口）',
+      waitingFor: '等待前置',
+      cancelledTask: '已取消',
+      cancel: '取消任务',
+      reassign: '改派',
+      verified: '已验证',
+      verifyFailed: '验证未通过',
+      context: '团队约定',
+      contextHint: '目录、构建/测试命令、禁止改动等；新成员首次派活时自动附带。',
+      saveContext: '保存约定',
       taskStale: '待恢复',
       taskDone: '已完成',
       taskAwaiting: '待验收',
@@ -444,6 +455,17 @@ window.__ModuleLoader__.load({
       docStatusPending: 'Docs pending',
       docStatusDone: 'Docs updated',
       docRequired: 'Docs required',
+      bulkAccept: 'Accept all',
+      bulkAcceptHint: 'Accept every awaiting task of this member (documentation gate applies)',
+      waitingFor: 'Waiting for prerequisite',
+      cancelledTask: 'Cancelled',
+      cancel: 'Cancel task',
+      reassign: 'Reassign',
+      verified: 'Verified',
+      verifyFailed: 'Verification failed',
+      context: 'Team conventions',
+      contextHint: 'Paths, build/test commands, forbidden changes; attached automatically on the first dispatch.',
+      saveContext: 'Save conventions',
       taskStale: 'Needs recovery',
       taskDone: 'Done',
       taskBlocked: 'Blocked',
@@ -700,6 +722,8 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-task-verify{margin-top:2px;font-size:11.5px;color:var(--dsw-alias-state-success-primary,#15803d);word-break:break-word}
+.stm-task-verify-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
 .stm-task-doc{margin-top:2px;font-size:11.5px;color:var(--dsw-alias-state-warn-primary,#b45309)}
 .stm-task-doc-done{color:var(--dsw-alias-state-success-primary,#15803d)}
 .stm-task-urgency{margin-top:2px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-state-error-primary,#dc2626)}
@@ -1327,6 +1351,59 @@ window.__ModuleLoader__.load({
     }
 
     /** 批量编辑：一屏改所有成员的名称/角色/优先级，保存一次，通知可选。 */
+    /** 团队约定编辑器：目录、构建/测试命令、禁止改动。 */
+    function ContextDialog({ state, onNotice, onClose }) {
+      const [context, setContext] = useState(state?.team?.context ?? '')
+      const [verify, setVerify] = useState(state?.team?.verifyCommand ?? '')
+      const [busy, setBusy] = useState(false)
+      function save() {
+        setBusy(true)
+        act(withTeam(state, { kind: 'set-context', context, verifyCommand: verify })).then(result => {
+          setBusy(false)
+          if (result.ok === false) {
+            onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+            return
+          }
+          onNotice(t('saveDone'))
+          onClose()
+        })
+      }
+      return h('div', { className: 'stm-modal-backdrop', onClick: onClose },
+        h('div', { className: 'stm-modal-card', onClick: event => event.stopPropagation() },
+          h('div', { className: 'stm-inline', style: { justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '10px' } },
+            h('div', null,
+              h('h2', { className: 'stm-dialog-title' }, t('context')),
+              h('p', { className: 'stm-dialog-sub' }, t('contextHint'))
+            ),
+            h('button', { className: 'stm-icon-btn', onClick: onClose, title: t('cancel') }, h(Icon, { name: 'close' }))
+          ),
+          h('label', { className: 'stm-field-block' }, t('context'),
+            h('textarea', {
+              className: 'stm-input stm-textarea',
+              rows: 10,
+              value: context,
+              onChange: event => setContext(event.target.value)
+            })
+          ),
+          h('label', { className: 'stm-field-block', style: { marginTop: '10px' } }, '验证命令',
+            h('input', {
+              className: 'stm-input',
+              value: verify,
+              placeholder: 'npm test',
+              onChange: event => setVerify(event.target.value)
+            })
+          ),
+          h('div', { className: 'stm-dialog-foot' },
+            h('span', null, ''),
+            h('div', { className: 'stm-dialog-foot-right' },
+              h(Button, { ghost: true, onClick: onClose }, t('cancel')),
+              h(Button, { primary: true, onClick: save, disabled: busy }, busy ? '…' : t('saveContext'))
+            )
+          )
+        )
+      )
+    }
+
     function BatchEditMembers({ state, onNotice, onClose }) {
       const team = state?.team
       const members = team?.members ?? []
@@ -1616,7 +1693,24 @@ window.__ModuleLoader__.load({
                     })
                   }
                 }, t('docSet')),
-              h(Button, { ghost: true, onClick: remove, disabled: busy !== '' }, t('remove'))
+              h(Button, { ghost: true, onClick: remove, disabled: busy !== '' }, t('remove')),
+              (state?.team?.tasks ?? []).some(task => task.sessionId === member.sessionId && task.state === 'awaiting-acceptance')
+                ? h(Button, {
+                  ghost: true,
+                  disabled: busy !== '',
+                  onClick: () => {
+                    const pending = (state?.team?.tasks ?? []).filter(task => task.sessionId === member.sessionId && task.state === 'awaiting-acceptance')
+                    if (typeof window.confirm === 'function' && !window.confirm(`${t('bulkAccept')}：${pending.length} 个任务？`)) return
+                    setBusy('bulk')
+                    act(withTeam(state, { kind: 'accept-tasks', taskIds: pending.map(task => task.id) })).then(result => {
+                      setBusy('')
+                      if (result.ok === false) onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+                      else onNotice(`${t('done')}: ${t('accepted')} ${result.accepted ?? 0}`)
+                      onClose()
+                    })
+                  }
+                }, `${t('bulkAccept')}（${(state?.team?.tasks ?? []).filter(task => task.sessionId === member.sessionId && task.state === 'awaiting-acceptance').length}）`)
+                : null
             ),
             h('div', { className: 'stm-inline', style: { gap: '6px' } },
               h(Button, { ghost: true, onClick: onClose }, t('cancel')),
@@ -2199,6 +2293,8 @@ window.__ModuleLoader__.load({
 
     function taskStateOf(task) {
       if (task.state === 'queued' || task.state === 'outbox') return { label: t('taskQueued'), kind: 'queued' }
+      if (task.state === 'waiting') return { label: t('waitingFor'), kind: 'stale' }
+      if (task.state === 'cancelled') return { label: t('cancelledTask'), kind: 'off' }
       if (task.state === 'awaiting-acceptance') return { label: t('taskAwaiting'), kind: 'awaiting' }
       if (task.state === 'accepted') return { label: t('taskDone'), kind: 'done' }
       if (task.state === 'done') return { label: t('taskDone'), kind: 'done' }
@@ -2214,7 +2310,7 @@ window.__ModuleLoader__.load({
       const [visible, setVisible] = useState(10)
       const [open, setOpen] = useCollapse('tasks', true)
       const all = state?.team?.tasks ?? []
-      const openTasks = all.filter(task => ['queued', 'outbox', 'dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'].includes(task.state))
+      const openTasks = all.filter(task => ['queued', 'outbox', 'waiting', 'dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'].includes(task.state))
       const list = tab === 'open' ? openTasks : all
       const total = Number(state?.team?.taskTotal ?? all.length)
       const ordered = list.slice().reverse()
@@ -2294,6 +2390,12 @@ window.__ModuleLoader__.load({
                         `${t('urgencyLabel')}：${t(`urgency${task.urgency[0].toUpperCase()}${task.urgency.slice(1)}`)}`
                         + (task.degraded === true ? `（${t('degradedTo')}）` : '')
                         + (task.urgencyReason !== '' ? ` · ${task.urgencyReason}` : ''))
+                      : null,
+                    task.verify !== null && task.verify !== undefined
+                      ? h('div', { className: `stm-task-verify stm-task-verify-${task.verify.ok === true ? 'ok' : 'bad'}` },
+                        task.verify.ok === true
+                          ? `${t('verified')}：${task.verify.exitCode}`
+                          : `${t('verifyFailed')}：exit ${task.verify.exitCode} · ${String(task.verify.output ?? '').slice(-200)}`)
                       : null,
                     task.evidence !== undefined && task.evidence !== ''
                       ? h('div', { className: 'stm-task-evidence' }, `${t('evidence')}：${task.evidence}`)
@@ -3074,6 +3176,7 @@ window.__ModuleLoader__.load({
       const [sideOpen, setSideOpen] = useState(false)
       const [settingsId, setSettingsId] = useState('')
       const [batchOpen, setBatchOpen] = useState(false)
+      const [contextOpen, setContextOpen] = useState(false)
       const [sideClosing, setSideClosing] = useState(false)
       const sideTimer = useRef(null)
       const team = state?.team
@@ -3238,6 +3341,7 @@ window.__ModuleLoader__.load({
                       })
                     }
                   },
+                  { label: t('context'), onClick: () => setContextOpen(true) },
                   { label: t('batchEdit'), onClick: () => setBatchOpen(true) },
                   team.docOwner === ''
                     ? null
@@ -3334,6 +3438,9 @@ window.__ModuleLoader__.load({
                   onClose: () => setSettingsId('')
                 })
             })(),
+          contextOpen
+            ? h(ContextDialog, { state, onNotice, onClose: () => setContextOpen(false) })
+            : null,
           batchOpen
             ? h(BatchEditMembers, { state, onNotice, onClose: () => setBatchOpen(false) })
             : null,

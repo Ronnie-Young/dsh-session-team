@@ -334,7 +334,7 @@ test('Config 提供可用的默认值', () => {
 test('注册工具：编排/验收类给 Lead，汇报类给成员', async () => {
   const h = await harness(TEAM)
   assert.deepEqual(h.tools.map(definition => definition.name).sort(),
-    ['team_accept', 'team_collect', 'team_dispatch', 'team_doc', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster'])
+    ['team_accept', 'team_collect', 'team_context', 'team_dispatch', 'team_doc', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster'])
 })
 
 test('工具可见性按角色分流：Lead 看编排类，成员只看汇报', async () => {
@@ -1496,6 +1496,114 @@ test('文档工单会合并，且只下发给文档角色', async () => {
   const docMessages = h.prompts.filter(message => message.sessionId === 'session-b' && message.content[0].text.includes('文档工单'))
   assert.equal(docMessages.length, 1, '文档角色收到一条合并消息')
   assert.equal(h.prompts.filter(message => message.content[0].text.includes('文档工单') && message.sessionId !== 'session-b').length, 0)
+})
+
+test('任务依赖：前置未验收时挂起，验收后自动放行', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0 })
+  const first = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '前置' }] }, h.exec('session-lead'))
+  const dep = first.results[0].taskId
+  const second = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'qa', text: '后续', after: [dep] }],
+  }, h.exec('session-lead'))
+  const follow = second.results[0].taskId
+  const s1 = await h.callRoute('/session-team/state')
+  assert.equal(s1.team.tasks.find(item => item.id === follow).state, 'waiting')
+  assert.equal(h.prompts.filter(m => m.content[0].text.includes('后续')).length, 0, '前置未完成不派后续')
+
+  await h.tool('team_report').execute({ taskId: dep, state: 'done', summary: '前置完成', evidence: 'x' }, h.exec('session-a'))
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'accept-task', taskId: dep } })
+  await tick(20)
+  const s2 = await h.callRoute('/session-team/state')
+  assert.equal(s2.team.tasks.find(item => item.id === follow).state, 'dispatched')
+  assert.equal(h.prompts.filter(m => m.content[0].text.includes('后续')).length, 1, '前置通过后自动放行')
+})
+
+test('WIP 上限：在手任务满了就不再下发新任务', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0, maxOpenPerMember: 1 })
+  const a = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '任务一' }] }, h.exec('session-lead'))
+  const b = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '任务二' }] }, h.exec('session-lead'))
+  await tick(20)
+  const state = await h.callRoute('/session-team/state')
+  const t1 = state.team.tasks.find(item => item.id === a.results[0].taskId)
+  const t2 = state.team.tasks.find(item => item.id === b.results[0].taskId)
+  assert.equal(t1.state, 'dispatched')
+  assert.equal(t2.state, 'queued', '超过 WIP 上限的任务留在队列')
+})
+
+test('取消与改派', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0 })
+  const d = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '会被取消' }] }, h.exec('session-lead'))
+  const taskId = d.results[0].taskId
+  const cancelled = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'cancel-task', taskId, reason: '需求变了' },
+  })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.state, 'cancelled')
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.tasks.find(item => item.id === taskId).state, 'cancelled')
+
+  const d2 = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '改派' }] }, h.exec('session-lead'))
+  const id2 = d2.results[0].taskId
+  const moved = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'reassign-task', taskId: id2, member: 'qa' },
+  })
+  assert.equal(moved.ok, true)
+  await tick(20)
+  assert.equal(h.prompts.filter(m => m.content[0].text.includes('改派') && m.sessionId === 'session-b').length, 1)
+})
+
+test('团队上下文：首次派活注入，之后可用 team_context 读取', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0 })
+  await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'set-context', context: '只改 packages/web；测试命令 npm test' },
+  })
+  await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '按约定改' }] }, h.exec('session-lead'))
+  const first = h.prompts.find(m => m.content[0].text.includes('按约定改'))
+  assert.match(first.content[0].text, /团队约定/)
+  assert.match(first.content[0].text, /packages\/web/)
+
+  await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '第二个任务' }] }, h.exec('session-lead'))
+  const later = h.prompts.filter(m => m.content[0].text.includes('第二个任务')).at(-1)
+  assert.equal(later.content[0].text.includes('团队约定'), false, '只在首次注入')
+
+  const view = await h.tool('team_context').execute({}, h.exec('session-a'))
+  assert.match(view.context, /packages\/web/)
+})
+
+test('成员报 done 时插件自动跑验证命令并附结果', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, verifyCommand: 'node -e "process.exit(0)"' })
+  const d = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '验证' }] }, h.exec('session-lead'))
+  const taskId = d.results[0].taskId
+  await h.tool('team_report').execute({ taskId, state: 'done', summary: '完成', evidence: 'npm test: 1/1' }, h.exec('session-a'))
+  const state = await h.callRoute('/session-team/state')
+  const task = state.team.tasks.find(item => item.id === taskId)
+  assert.equal(task.verify.ok, true, '验证命令通过后标记 ok')
+  assert.equal(task.verify.exitCode, 0)
+})
+
+test('批量通过：一次验收多个任务，并尊重文档口', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const d = await h.tool('team_dispatch').execute({
+    tasks: [
+      { target: 'backend', text: 'A' },
+      { target: 'backend', text: 'B', docs: true },
+    ],
+  }, h.exec('session-lead'))
+  const [idA, idB] = d.results.map(item => item.taskId)
+  await h.tool('team_report').execute({ taskId: idA, state: 'done', summary: 'A 完成', evidence: 'x' }, h.exec('session-a'))
+  await h.tool('team_report').execute({ taskId: idB, state: 'done', summary: 'B 完成', evidence: 'y' }, h.exec('session-a'))
+
+  const refused = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'accept-tasks', taskIds: [idA, idB] },
+  })
+  assert.equal(refused.ok, false, '缺文档时批量通过被拒')
+  assert.match(String(refused.error?.message ?? refused.error), /缺文档/)
+  const forced = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'accept-tasks', taskIds: [idA, idB], force: true },
+  })
+  assert.equal(forced.ok, true)
+  assert.equal(forced.accepted, 2)
+  assert.equal(forced.remaining, 0)
 })
 
 test('未知操作返回错误而不是抛出面板路由', async () => {

@@ -76,6 +76,10 @@ export const Config = Schema.object({
   maxPushesPerHour: Schema.number().default(12).description('每个预算窗口内最多唤醒 Lead 的次数；0 表示不限。'),
   pushWindowMs: Schema.number().default(3_600_000).description('唤醒预算的窗口长度（毫秒），默认一小时。'),
   retryDelayMs: Schema.number().default(60_000).description('被预算/冷却/Lead 忙碌挡下后多久重试投递（毫秒）。'),
+  maxOpenPerMember: Schema.number().default(3).description('每个成员同时在手（未验收）的任务上限；超出时新任务留在出站队列，形成背压。'),
+  verifyCommand: Schema.string().default('').description('团队级验证命令（如 "npm test"）：成员报 done 时插件自动执行，结果作为证据附上。'),
+  verifyTimeoutMs: Schema.number().default(120_000).description('验证命令超时（毫秒）。'),
+  checkpointMinutes: Schema.number().default(30).description('长任务多久没有汇报就催一次 progress；0 表示关闭。'),
   maxTasksPerMessage: Schema.number().default(8).description('一条派活消息里最多合并几张任务卡。'),
   outboxDebounceMs: Schema.number().default(500).description('出站队列合并窗口（毫秒）。'),
   stopBudgetPerMember: Schema.number().default(2).description('每人每小时最多几次叫停（stop）；超出降级为修正。'),
@@ -140,6 +144,10 @@ function normalizeTeam(raw, index) {
     // 成员变动通知：manual = 只在用户点「发送变更通知」时投递；auto = Lead 空闲即投递。
     notifyMode: raw.notifyMode === 'auto' ? 'auto' : 'manual',
     docOwner: typeof raw.docOwner === 'string' ? raw.docOwner : '',
+    context: typeof raw.context === 'string' ? raw.context : '',
+    verifyCommand: typeof raw.verifyCommand === 'string' && raw.verifyCommand.trim() !== ''
+      ? raw.verifyCommand.trim()
+      : null,
     docPaths: Array.isArray(raw.docPaths) ? raw.docPaths.map(item => String(item)).filter(item => item !== '') : [],
     createdAt: Number.isFinite(raw.createdAt) ? Number(raw.createdAt) : Date.now(),
   }
@@ -1026,11 +1034,35 @@ export async function apply(ctx, config) {
     }
   }
 
+  /** 长任务检查点：任务下发很久还没有任何汇报时催一条 progress（每个任务最多催一次）。 */
+  async function checkpointLongTasks(team) {
+    if (config.checkpointMinutes <= 0) return 0
+    const deadline = Date.now() - Math.max(1, config.checkpointMinutes) * 60_000
+    let nudged = 0
+    for (const task of assignments) {
+      if (task.teamId !== team.id) continue
+      if (task.state !== 'dispatched' && task.state !== 'running') continue
+      if (task.lastReportId !== '' || task.checkpointNudged === true) continue
+      if (Number(task.sentAt ?? task.dispatchedAt) > deadline) continue
+      task.checkpointNudged = true
+      nudged += 1
+      try {
+        await promptSession(task.sessionId,
+          `[团队协作] 任务 ${task.id}「${task.subject}」已经进行一段时间了，还没有回执。`
+          + '先报一条 progress（taskId + summary + evidence 说明当前进展与已改文件），再继续，不要中断手上的工作。',
+          'queue', idleSignal())
+      } catch { /* 下个周期再试 */ }
+    }
+    if (nudged > 0) scheduleLedgerSave()
+    return nudged
+  }
+
   /** 兜底巡检：定期把有积压的团队再试一次，防止「没新事件就永远不投递」。 */
   function sweepPending() {
     for (const team of teams) {
       if (outboxOf(team, '').length > 0) scheduleOutboxFlush(team)
       if (pendingDocTicketsOf(team).length > 0) scheduleDocFlush(team)
+      checkpointLongTasks(team).catch(() => { /* 下个周期再试 */ })
       if (pendingReportsOf(team).length === 0) continue
       if (deliveryTimers.has(team.id) || retryTimers.has(team.id)) continue
       scheduleDelivery(team, false)
@@ -1223,8 +1255,29 @@ export async function apply(ctx, config) {
 
   // ---- 派活 ----
 
-  const OPEN_TASK_STATES = new Set(['dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'])
+  const OPEN_TASK_STATES = new Set(['queued', 'outbox', 'waiting', 'dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'])
+  /** 正在占用成员 WIP 的状态（排队不算，还没交到成员手上）。 */
+  const ACTIVE_TASK_STATES = new Set(['dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected', 'blocked'])
   const isOpenTask = task => OPEN_TASK_STATES.has(task.state)
+
+  /** 在团队目录执行验证命令，返回是否通过。 */
+  async function runVerify(team) {
+    const command = typeof team.verifyCommand === 'string' && team.verifyCommand !== ''
+      ? team.verifyCommand
+      : (typeof config.verifyCommand === 'string' ? config.verifyCommand.trim() : '')
+    if (command === '') return null
+    const { spawn } = await import('node:child_process')
+    return await new Promise(resolve => {
+      let output = ''
+      const cwd = team.cwd === '' ? process.cwd() : team.cwd
+      const child = spawn(command, { cwd, shell: true, timeout: Math.max(5_000, config.verifyTimeoutMs) })
+      const append = chunk => { output = (output + String(chunk)).slice(-4000) }
+      child.stdout?.on('data', append)
+      child.stderr?.on('data', append)
+      child.on('error', error => resolve({ ok: false, exitCode: -1, output: String(error) }))
+      child.on('close', code => resolve({ ok: code === 0, exitCode: code ?? -1, output }))
+    })
+  }
 
   /** 把一份汇报挂到对应派活：优先按 taskId，其次按该成员最早的未完成任务。 */
   function linkReportToAssignment(team, report) {
@@ -1246,6 +1299,7 @@ export async function apply(ctx, config) {
       return
     }
     task.evidence = report.evidence ?? ''
+    task.verify = report.verify ?? null
     task.needsDecision = report.needsDecision === true
     if (report.state === 'blocked') {
       task.state = 'blocked'
@@ -1345,10 +1399,34 @@ export async function apply(ctx, config) {
       + '即使只做了一部分也要报 progress。不要直接给 Lead 发消息。\n'
   }
 
+  /** 前置任务通过后，放行等待中的后续任务。 */
+  function releaseDependents(team) {
+    let released = 0
+    for (const task of assignments) {
+      if (task.teamId !== team.id || task.state !== 'waiting') continue
+      const deps = (Array.isArray(task.dependsOn) ? task.dependsOn : [])
+        .map(id => assignments.find(candidate => candidate.id === id))
+        .filter(candidate => candidate !== undefined)
+      if (deps.length === 0 || deps.every(dep => dep.state === 'accepted')) {
+        task.state = 'queued'
+        released += 1
+      }
+    }
+    if (released > 0) {
+      scheduleLedgerSave()
+      scheduleOutboxFlush(team)
+    }
+    return released
+  }
+
   /** 一条消息里合并多张任务卡（按紧急度、再按序号排）。 */
   function outboxText(team, member, cards) {
-    const brief = config.briefOnDispatch && !briefed.has(member.sessionId)
+    const firstTime = !briefed.has(member.sessionId)
+    const brief = config.briefOnDispatch && firstTime
       ? `[团队协作] 团队「${team.name}」：你是成员 ${memberLabel(member)}，优先级 ${member.stage}。Lead 会话是 ${team.lead}。\n`
+        + (typeof team.context === 'string' && team.context.trim() !== ''
+          ? `以下是团队约定（必须遵守）：\n${team.context.trim()}\n`
+          : '')
       : '[团队协作] '
     briefed.add(member.sessionId)
     if (cards.length === 1) return `${brief}${taskCard(team, cards[0], 0, 1)}`
@@ -1388,6 +1466,7 @@ export async function apply(ctx, config) {
           requestedUrgency: requested,
           urgencyReason: reason,
           docsRequired: task.docs === true,
+          dependsOn: Array.isArray(task.after) ? task.after.map(String) : [],
           degraded: admitted.degraded,
           degradedReason: admitted.reason,
           sentAt: 0,
@@ -1401,6 +1480,17 @@ export async function apply(ctx, config) {
           rejectReason: '',
         }
         assignments.push(assignment)
+        // 前置任务未验收 → 先挂 waiting，等前置通过再放行。
+        const deps = assignment.dependsOn
+          .map(id => assignments.find(candidate => candidate.id === id))
+          .filter(candidate => candidate !== undefined)
+        const unmet = deps.filter(dep => dep.state !== 'accepted')
+        if (unmet.length > 0) {
+          assignment.state = 'waiting'
+          scheduleLedgerSave()
+          results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id, urgency: assignment.urgency, degraded: admitted.degraded, waiting: unmet.length })
+          continue
+        }
         // 叫停：绕过队列，立刻打断当前回合。
         if (admitted.urgency === 'stop') {
           recordUrgency(team, member, 'stop')
@@ -1442,9 +1532,16 @@ export async function apply(ctx, config) {
   }
 
   /** 把某成员出站队列里的一批任务合并成一条消息发出去。 */
+  /** 成员当前在手（已下发未验收）的任务数。 */
+  const activeTasksOf = (team, sessionId) => assignments.filter(task => task.teamId === team.id
+    && task.sessionId === sessionId
+    && ACTIVE_TASK_STATES.has(task.state)).length
+
   async function flushOneOutbox(team, member) {
     const pending = outboxOf(team, member.sessionId)
     if (pending.length === 0) return 0
+    // 背压：在手任务已达上限时不再下发，留在队列等验收。
+    if (config.maxOpenPerMember > 0 && activeTasksOf(team, member.sessionId) >= config.maxOpenPerMember) return 0
     if (!(await sessionIdle(member.sessionId))) return 0
     const batch = pending.slice(0, Math.max(1, config.maxTasksPerMessage))
     try {
@@ -1942,6 +2039,7 @@ export async function apply(ctx, config) {
                 },
                 reason: { type: 'string', description: 'Required for stop/correction: why this cannot wait.' },
                 docs: { type: 'boolean', default: false, description: 'Mark the task as requiring a documentation update before it can be accepted.' },
+                after: { type: 'array', items: { type: 'string' }, description: 'Prerequisite task ids; this task is released only after they are accepted.' },
               },
             },
           },
@@ -2158,6 +2256,9 @@ export async function apply(ctx, config) {
         const needsDecision = args.needsDecision === true
         const body = String(args.body ?? '').trim()
         const taskId = String(args.taskId ?? '').trim() || 'adhoc'
+        // 报告完成时跑一次团队验证命令，把真实结果作为证据（不信任自述）。
+        let verify = null
+        if (state === 'done') verify = await runVerify(team)
         const pushable = PUSHABLE_STATES.has(state) || needsDecision
         const report = {
           id: `report-${Date.now()}-${++reportSeq}`,
@@ -2177,6 +2278,7 @@ export async function apply(ctx, config) {
           needsDecision,
           // progress 只更新看板：直接视为「不需要推送」，避免占用待读计数。
           pushable,
+          verify,
           body,
           createdAt: new Date().toISOString(),
           delivered: pushable === false,
@@ -2337,7 +2439,10 @@ export async function apply(ctx, config) {
             })
           }
         }
-        if (accepted > 0) scheduleLedgerSave()
+        if (accepted > 0) {
+          scheduleLedgerSave()
+          releaseDependents(team)
+        }
         return {
           results,
           accepted,
@@ -2516,6 +2621,31 @@ export async function apply(ctx, config) {
       const team = teamForAgent(agent.id)
       return team !== null && team.docOwner !== '' && team.docOwner === agent.id
     })
+
+    register({
+      name: 'team_context',
+      description: 'Read the team conventions (paths, build/test commands, forbidden changes) before starting work.',
+      parameters: { type: 'object', additionalProperties: false, properties: {} },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['context', 'verifyCommand'],
+          properties: {
+            context: { type: 'string' },
+            verifyCommand: { type: 'string' },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.context === '' ? 'No team context recorded.' : value.context,
+        }],
+      },
+      async execute(_args, exec) {
+        const team = requireTeam(exec.agent?.id, 'team_context')
+        return { context: team.context ?? '', verifyCommand: team.verifyCommand ?? '' }
+      },
+    }, 'session-team: tool team_context', ({ agent }) => agent !== undefined && teamForAgent(agent.id) !== null)
 
     register({
       name: 'team_models',
@@ -2782,6 +2912,7 @@ export async function apply(ctx, config) {
               degradedReason: task.degradedReason ?? '',
               sentAt: Number(task.sentAt ?? 0),
               docsRequired: task.docsRequired === true,
+              verify: task.verify ?? null,
               docStatus: task.docsRequired !== true
                 ? 'none'
                 : (ticket => ticket === null ? 'missing' : ticket.status === 'done' ? 'done' : 'pending')(docTicketForTask(task)),
@@ -2805,6 +2936,8 @@ export async function apply(ctx, config) {
           awaitingAcceptance: teamTasks.filter(task => task.state === 'awaiting-acceptance').length,
           outboxQueued: teamTasks.filter(task => task.state === 'queued').length,
           docOwner: team.docOwner,
+          context: team.context ?? '',
+          verifyCommand: team.verifyCommand ?? '',
           docPending: pendingDocTicketsOf(team).length,
           taskTotal: teamTasks.length,
           tasks,
@@ -3028,6 +3161,54 @@ export async function apply(ctx, config) {
             }
             return { changed: true, updated: effective.length, changes }
           }
+          case 'cancel-task': {
+            const taskId = String(body.taskId ?? '').trim()
+            const task = assignments.find(candidate => candidate.id === taskId)
+            if (task === undefined) throw new Error('没有这个任务')
+            if (task.state === 'accepted') throw new Error('任务已验收，不能取消')
+            const previous = task.state
+            task.state = 'cancelled'
+            task.cancelledAt = Date.now()
+            task.cancelReason = String(body.reason ?? '').trim()
+            scheduleLedgerSave()
+            if (previous === 'dispatched' || previous === 'running') {
+              try {
+                await promptSession(task.sessionId,
+                  `[团队协作] 任务 ${task.id}「${task.subject}」已取消，不要继续做。`
+                  + (task.cancelReason === '' ? '' : `\n原因：${task.cancelReason}`),
+                  'queue', idleSignal())
+              } catch { /* 通知失败不影响取消 */ }
+            }
+            releaseDependents(team)
+            return { ok: true, taskId: task.id, previous, state: task.state }
+          }
+          case 'reassign-task': {
+            const taskId = String(body.taskId ?? '').trim()
+            const task = assignments.find(candidate => candidate.id === taskId)
+            if (task === undefined) throw new Error('没有这个任务')
+            const member = team.members.find(candidate => candidate.sessionId === String(body.sessionId ?? ''))
+              ?? team.members.find(candidate => candidate.name === String(body.member ?? ''))
+            if (member === undefined) throw new Error('目标成员不在团队里')
+            if (task.sessionId === member.sessionId) throw new Error('任务已经在这个成员名下')
+            const previous = { sessionId: task.sessionId, name: task.name }
+            task.sessionId = member.sessionId
+            task.name = member.name
+            task.state = 'queued'
+            task.reassignedAt = Date.now()
+            task.resumeCount = 0
+            scheduleLedgerSave()
+            scheduleOutboxFlush(team)
+            return { ok: true, taskId: task.id, from: previous, to: { sessionId: member.sessionId, name: member.name } }
+          }
+          case 'set-context': {
+            const team = targetTeam(body)
+            team.context = String(body.context ?? '')
+            if (typeof body.verifyCommand === 'string') {
+              team.verifyCommand = body.verifyCommand.trim() === '' ? null : body.verifyCommand.trim()
+            }
+            scheduleTeamsSave()
+            return { changed: true, context: team.context, verifyCommand: team.verifyCommand }
+          }
           case 'set-doc-owner': {
             const team = targetTeam(body)
             const sessionId = String(body.sessionId ?? '').trim()
@@ -3157,10 +3338,37 @@ export async function apply(ctx, config) {
             task.state = 'accepted'
             task.acceptedAt = Date.now()
             scheduleLedgerSave()
+            const released = releaseDependents(teamById(task.teamId) ?? targetTeam(body))
             try {
               await promptSession(task.sessionId, `[团队协作] 任务 ${task.id}「${task.subject}」已通过验收，无需再改。`, 'queue', idleSignal())
             } catch { /* 通知失败不影响验收 */ }
-            return { ok: true, taskId: task.id, state: task.state }
+            return { ok: true, taskId: task.id, state: task.state, released }
+          }
+          case 'accept-tasks': {
+            const ids = Array.isArray(body.taskIds) ? body.taskIds.map(String) : []
+            if (ids.length === 0) throw new Error('至少提交一个任务')
+            const team = targetTeam(body)
+            const targets = assignments.filter(task => task.teamId === team.id && ids.includes(task.id))
+            const blocked = targets.filter(task => task.docsRequired === true
+              && (docTicketForTask(task) === null || docTicketForTask(task).status !== 'done'))
+            if (blocked.length > 0 && body.force !== true) {
+              throw new Error(`还有 ${blocked.length} 个任务缺文档：${blocked.map(task => task.id).join(', ')}（可用 force 强制）`)
+            }
+            let accepted = 0
+            for (const task of targets) {
+              if (task.state !== 'awaiting-acceptance') continue
+              task.state = 'accepted'
+              task.acceptedAt = Date.now()
+              accepted += 1
+              try {
+                await promptSession(task.sessionId, `[团队协作] 任务 ${task.id}「${task.subject}」已通过验收，无需再改。`, 'queue', idleSignal())
+              } catch { /* 忽略 */ }
+            }
+            if (accepted > 0) {
+              scheduleLedgerSave()
+              releaseDependents(team)
+            }
+            return { ok: true, accepted, remaining: assignments.filter(task => task.teamId === team.id && task.state === 'awaiting-acceptance').length }
           }
           case 'reject-task': {
             const taskId = String(body.taskId ?? '').trim()
@@ -3344,6 +3552,9 @@ export async function apply(ctx, config) {
           case 'set-lead':
           case 'set-notify-mode':
           case 'set-doc-owner':
+          case 'set-context':
+          case 'cancel-task':
+          case 'reassign-task':
             return { ok: true, ...(await rosterAction(targetTeam(body), body)) }
           default:
             throw new Error(`未知操作 ${body.kind}`)
