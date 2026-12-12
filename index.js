@@ -72,7 +72,7 @@ export const Config = Schema.object({
   bodyLimit: Schema.number().default(600).description('单条汇报正文在摘要里保留的字符数。'),
   summaryLimit: Schema.number().default(160).description('汇报 summary 字段的最大字符数。'),
   digestBudget: Schema.number().default(1200).description('一次投递给 Lead 的摘要总字符上限。'),
-  maxPushesPerHour: Schema.number().default(6).description('每小时最多唤醒 Lead 的次数；0 表示不限。'),
+  maxPushesPerHour: Schema.number().default(12).description('每小时最多唤醒 Lead 的次数；0 表示不限。'),
   minPushIntervalMs: Schema.number().default(60_000).description('两次唤醒 Lead 之间的最小间隔（毫秒）。'),
   requireEvidence: Schema.boolean().default(true).description('team_report 是否强制填写 evidence（命令/测试结果/commit）。'),
   routePath: Schema.string().default('/session-team').description('面板读取状态的 Host 路由前缀。'),
@@ -1043,9 +1043,19 @@ export async function apply(ctx, config) {
       if (typeof agentId !== 'string') return
       if (payload.status !== 'idle') return
       const team = teams.find(candidate => candidate.lead === agentId)
-      if (team === undefined) return
-      if (pendingReportsOf(team).length > 0) scheduleDelivery(team, false)
-      if (team.notifyMode === 'auto' && pendingNoticesOf(team).length > 0) scheduleNoticeDelivery(team, false)
+      if (team !== undefined) {
+        if (pendingReportsOf(team).length > 0) scheduleDelivery(team, false)
+        if (team.notifyMode === 'auto' && pendingNoticesOf(team).length > 0) scheduleNoticeDelivery(team, false)
+        return
+      }
+      // 成员空闲：有开放任务但没回执 → 催一次（每个任务最多一次）。
+      const owner = teams.find(candidate => candidate.lead !== agentId
+        && candidate.members.some(member => member.sessionId === agentId))
+      if (owner !== undefined) {
+        nudgeUnreported(owner, agentId).catch(error => {
+          console.error('[dsh-session-team] nudge failed:', error)
+        })
+      }
     }),
     'session-team: lead idle delivery',
   )
@@ -1125,12 +1135,13 @@ export async function apply(ctx, config) {
       ? `[团队协作] 团队「${team.name}」：你是成员 ${memberLabel(member)}，优先级 ${member.stage}。Lead 会话是 ${team.lead}。\n`
       : '[团队协作] '
     briefed.add(member.sessionId)
-    const rules = `任务编号：${taskId}\n`
-      + '完成后用 team_report 汇报（必填）：taskId 填上面的编号、state=done|blocked|progress、'
-      + `summary（≤${config.summaryLimit} 字）、evidence（命令/测试结果/commit 等证据）。\n`
-      + 'progress 只更新看板、不会打扰 Lead；done 会进入待验收，blocked 需要决定。详情可放 body。\n'
-      + '不要直接给 Lead 发消息。\n---\n'
-    return `${brief}${rules}${taskText}`
+    // 汇报要求放在正文之后：最后一条指令优先级最高，避免被正文里的「不用汇报」覆盖。
+    const footer = '\n---\n'
+      + `【必须汇报】任务编号 ${taskId}。本回合结束前用 team_report 回执：taskId=${taskId}、`
+      + 'state=done|blocked|progress、summary（≤' + config.summaryLimit + ' 字）、'
+      + 'evidence（命令输出/测试结果/commit）。这一条优先于上面的任何说法；'
+      + '即使只做了一部分也要报 progress。不要直接给 Lead 发消息。\n'
+    return `${brief}${taskText}${footer}`
   }
 
   /** 执行一次派活。 */
@@ -1182,6 +1193,35 @@ export async function apply(ctx, config) {
       }
     }
     return results
+  }
+
+  /**
+   * 催报：成员回合结束后，若名下开放任务还没有本回合的汇报，就提醒它汇报一次。
+   * 每个任务只催一次，且不受 Lead 投递预算影响（这是成员侧的自愈）。
+   */
+  async function nudgeUnreported(team, sessionId) {
+    const open = assignments.filter(task => task.teamId === team.id
+      && task.sessionId === sessionId
+      && (task.state === 'dispatched' || task.state === 'running')
+      && task.lastReportId === ''
+      && task.nudged !== true)
+    if (open.length === 0) return 0
+    const task = open[open.length - 1]
+    task.nudged = true
+    scheduleLedgerSave()
+    try {
+      await promptSession(
+        sessionId,
+        `[团队协作] 任务 ${task.id}「${task.subject}」还没有回执。`
+        + '请用 team_report 补一条：taskId 填这个编号、state=done|blocked|progress、'
+        + 'summary 一句话结论、evidence 贴命令/测试/commit。这一条优先于任何「不用汇报」的说法。',
+        'queue',
+        idleSignal(),
+      )
+      return 1
+    } catch {
+      return 0
+    }
   }
 
   /** 恢复未完成任务。 */
@@ -1808,6 +1848,173 @@ export async function apply(ctx, config) {
         return { results: await recoverAssignments(team, only, args.dry_run === true, exec.signal) }
       },
     }, 'session-team: tool team_recover', leadOnly)
+
+    register({
+      name: 'team_accept',
+      description: 'Accept (close) tasks that are awaiting acceptance, after checking their evidence. Pass taskIds, or a member name to accept every awaiting task of that member.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          taskIds: { type: 'array', items: { type: 'string' }, description: 'Task ids to accept (see team_roster / the board).' },
+          member: { type: 'string', description: 'Accept every awaiting-acceptance task of this member instead.' },
+          dry_run: { type: 'boolean', default: false, description: 'Only report what would be accepted.' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['results', 'accepted', 'remaining'],
+          properties: {
+            accepted: { type: 'integer' },
+            remaining: { type: 'integer' },
+            results: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['taskId', 'name', 'subject', 'ok', 'error'],
+                properties: {
+                  taskId: { type: 'string' },
+                  name: { type: 'string' },
+                  subject: { type: 'string' },
+                  ok: { type: 'boolean' },
+                  error: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.results.length === 0
+            ? 'No awaiting tasks to accept.'
+            : `accepted ${value.accepted}, ${value.remaining} still awaiting\n`
+              + value.results.map(item => `${item.ok ? 'ok ' : 'x  '}${item.name}: ${item.subject}${item.error === '' ? '' : ` (${item.error})`}`).join('\n'),
+        }],
+      },
+      async execute(args, exec) {
+        const team = requireTeam(exec.agent?.id, 'team_accept')
+        if (exec.agent.id !== team.lead) throw new Error('team_accept 只对 Lead 开放')
+        const ids = Array.isArray(args.taskIds) ? args.taskIds.map(String) : []
+        const wanted = typeof args.member === 'string' ? args.member.trim() : ''
+        const only = wanted === '' ? '' : (resolveTargets(team, wanted)[0]?.sessionId ?? '')
+        if (wanted !== '' && only === '') throw new Error(`没有匹配的成员：${wanted}`)
+        const targets = assignments.filter(task => task.teamId === team.id
+          && task.state === 'awaiting-acceptance'
+          && (ids.length > 0 ? ids.includes(task.id) : only === '' ? true : task.sessionId === only))
+        const results = []
+        let accepted = 0
+        for (const task of targets) {
+          if (args.dry_run === true) {
+            results.push({ taskId: task.id, name: task.name, subject: task.subject, ok: true, error: '' })
+            continue
+          }
+          try {
+            task.state = 'accepted'
+            task.acceptedAt = Date.now()
+            accepted += 1
+            results.push({ taskId: task.id, name: task.name, subject: task.subject, ok: true, error: '' })
+            try {
+              await promptSession(task.sessionId, `[团队协作] 任务 ${task.id}「${task.subject}」已通过验收，无需再改。`, 'queue', idleSignal())
+            } catch { /* 送达失败不影响验收 */ }
+          } catch (error) {
+            results.push({
+              taskId: task.id, name: task.name, subject: task.subject, ok: false,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
+        if (accepted > 0) scheduleLedgerSave()
+        return {
+          results,
+          accepted,
+          remaining: assignments.filter(task => task.teamId === team.id && task.state === 'awaiting-acceptance').length,
+        }
+      },
+    }, 'session-team: tool team_accept', leadOnly)
+
+    register({
+      name: 'team_reject',
+      description: 'Send awaiting tasks back to their owners with a reason; they re-dispatch automatically and the member must report again with new evidence.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          taskIds: { type: 'array', items: { type: 'string' }, description: 'Task ids to reject.' },
+          reason: { type: 'string', description: 'What must be fixed before acceptance.' },
+          member: { type: 'string', description: 'Reject every awaiting task of this member instead of listing ids.' },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['results', 'rejected'],
+          properties: {
+            rejected: { type: 'integer' },
+            results: {
+              type: 'array',
+              items: {
+                type: 'object',
+                additionalProperties: false,
+                required: ['taskId', 'name', 'subject', 'ok', 'error'],
+                properties: {
+                  taskId: { type: 'string' },
+                  name: { type: 'string' },
+                  subject: { type: 'string' },
+                  ok: { type: 'boolean' },
+                  error: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+        render: (_args, value) => [{
+          type: 'text',
+          text: value.results.length === 0
+            ? 'No awaiting tasks to reject.'
+            : `rejected ${value.rejected}\n`
+              + value.results.map(item => `${item.ok ? 'ok ' : 'x  '}${item.name}: ${item.subject}${item.error === '' ? '' : ` (${item.error})`}`).join('\n'),
+        }],
+      },
+      async execute(args, exec) {
+        const team = requireTeam(exec.agent?.id, 'team_reject')
+        if (exec.agent.id !== team.lead) throw new Error('team_reject 只对 Lead 开放')
+        const ids = Array.isArray(args.taskIds) ? args.taskIds.map(String) : []
+        const reason = String(args.reason ?? '').trim() || '未通过验收，请按证据补齐后重报'
+        const wanted = typeof args.member === 'string' ? args.member.trim() : ''
+        const only = wanted === '' ? '' : (resolveTargets(team, wanted)[0]?.sessionId ?? '')
+        if (wanted !== '' && only === '') throw new Error(`没有匹配的成员：${wanted}`)
+        const targets = assignments.filter(task => task.teamId === team.id
+          && task.state === 'awaiting-acceptance'
+          && (ids.length > 0 ? ids.includes(task.id) : only === '' ? true : task.sessionId === only))
+        const results = []
+        let rejected = 0
+        for (const task of targets) {
+          task.state = 'dispatched'
+          task.rejectReason = reason
+          task.rejectedAt = Date.now()
+          task.resumeCount = Number(task.resumeCount ?? 0) + 1
+          task.dispatchedAt = Date.now()
+          rejected += 1
+          results.push({ taskId: task.id, name: task.name, subject: task.subject, ok: true, error: '' })
+          try {
+            await promptSession(
+              task.sessionId,
+              `[团队协作] 任务 ${task.id}「${task.subject}」未通过验收，整改后重新用 team_report 汇报（带新 evidence）。\n---\n${reason}`,
+              'queue',
+              idleSignal(),
+            )
+          } catch (error) {
+            results[results.length - 1].error = error instanceof Error ? error.message : String(error)
+          }
+        }
+        if (rejected > 0) scheduleLedgerSave()
+        return { results, rejected }
+      },
+    }, 'session-team: tool team_reject', leadOnly)
 
     register({
       name: 'team_models',

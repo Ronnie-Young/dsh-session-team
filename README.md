@@ -35,18 +35,18 @@ DSH 自带的 `subagent` / Team 任务板是“当前会话的子代理”。这
 | 方式 | target | 说明 |
 | --- | --- | --- |
 | **插件市场**（发现页） | 先在「发现 → 管理索引源」添加 `https://ronnie-young.github.io/dsh-plugins-market/index.json`，再在市场里搜索 `session-team` 安装 | 收录在 [dsh-plugins-market](https://github.com/Ronnie-Young/dsh-plugins-market) |
-| **GitHub 源**（免 clone） | `github:Ronnie-Young/dsh-session-team#v0.2.0` | pnpm 直接拉取 |
-| **Release 压缩包** | `https://github.com/Ronnie-Young/dsh-session-team/releases/download/v0.2.0/dsh-session-team-0.2.0.tgz` | 从 GitHub Release 直链安装 |
+| **GitHub 源**（免 clone） | `github:Ronnie-Young/dsh-session-team#v0.2.1` | pnpm 直接拉取 |
+| **Release 压缩包** | `https://github.com/Ronnie-Young/dsh-session-team/releases/download/v0.2.1/dsh-session-team-0.2.1.tgz` | 从 GitHub Release 直链安装 |
 | 本地目录（开发/排错） | `/你的路径/dsh-session-team` | 先 `git clone` |
 
-> 安装会申请 danger-full-access 权限，按提示批准。版本号在面板底部显示（`dsh-session-team v0.2.0`）。
+> 安装会申请 danger-full-access 权限，按提示批准。版本号在面板底部显示（`dsh-session-team v0.2.1`）。
 
 ## 用法
 
 1. 侧栏点「项目团队」图标 → **团队列表**；
 2. 「新建项目团队」：填工作目录（绝对路径，输入框带工作区路径下拉提示）、团队名，逐行填成员名 / 角色 / 阶段 / 模型，勾一个 Lead → 创建；插件会新建会话、设模型、把标题改成 `团队名 · 成员名`；
 3. 点进团队 → **团队详情**：成员状态/模型、改角色与模型、设 Lead、成员卡片左下「**＋ 添加角色**」新建智能体角色（=新建 session，可一次加多行、逐行选模型与 Agent 模式）、从已有会话加入、给成员派活、任务与恢复、汇报；
-4. Lead 工具：`team_roster`（看全员状态）、`team_dispatch`（派活，返回任务编号）、`team_collect`（读待处理汇报，或按 `ids` 回取完整原文）、`team_models`（列/换模型）、`team_recover`（恢复被中断的任务）；普通成员工具：`team_report`（结构化汇报）。
+4. Lead 工具：`team_roster`（看全员状态）、`team_dispatch`（派活，返回任务编号）、`team_collect`（读待处理汇报，或按 `ids` 回取完整原文）、`team_models`（列/换模型）、`team_recover`（恢复被中断的任务）、`team_accept` / `team_reject`（验收或打回待验收任务）；普通成员工具：`team_report`（结构化汇报）。
 
 ### 汇报契约（0.2 起）
 
@@ -92,7 +92,7 @@ CI：`.github/workflows/ci.yml`（push/PR 跑语法检查 + JSON 校验 + 测试
 
 ## 版本
 
-当前 **0.2.0**。版本号由作者（用户）决定：**未经用户明确同意不要修改**。
+当前 **0.2.1**。版本号由作者（用户）决定：**未经用户明确同意不要修改**。
 变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## License

@@ -331,17 +331,17 @@ test('Config 提供可用的默认值', () => {
   assert.equal(defaults.routePath, '/session-team')
 })
 
-test('注册四个工具：编排类给 Lead，汇报类给成员', async () => {
+test('注册工具：编排/验收类给 Lead，汇报类给成员', async () => {
   const h = await harness(TEAM)
   assert.deepEqual(h.tools.map(definition => definition.name).sort(),
-    ['team_collect', 'team_dispatch', 'team_models', 'team_recover', 'team_report', 'team_roster'])
+    ['team_accept', 'team_collect', 'team_dispatch', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster'])
 })
 
 test('工具可见性按角色分流：Lead 看编排类，成员只看汇报', async () => {
   const h = await harness(TEAM)
   const leadContext = { agent: { id: 'session-lead' } }
   const memberContext = { agent: { id: 'session-b' } }
-  for (const name of ['team_roster', 'team_dispatch', 'team_collect', 'team_models', 'team_recover']) {
+  for (const name of ['team_roster', 'team_dispatch', 'team_collect', 'team_models', 'team_recover', 'team_accept', 'team_reject']) {
     assert.equal(h.whenOf(name)(leadContext), true, `${name} 对 Lead 可见`)
     assert.equal(h.whenOf(name)(memberContext), false, `${name} 对成员隐藏`)
   }
@@ -1151,6 +1151,80 @@ test('按 id 回取汇报：正文不截断，且被归档后仍可取回', asyn
   const missing = await h.tool('team_collect').execute({ ids: ['report-does-not-exist'] }, h.exec('session-lead'))
   assert.deepEqual(missing.missing, ['report-does-not-exist'])
   await rm(dir, { recursive: true, force: true })
+})
+
+test('Lead 用 team_accept / team_reject 闭环验收', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const dispatched = await h.tool('team_dispatch').execute(
+    { tasks: [{ target: 'backend', text: '实现接口' }, { target: 'qa', text: '写验收脚本' }] },
+    h.exec('session-lead'),
+  )
+  const [taskA, taskB] = dispatched.results.map(item => item.taskId)
+
+  await h.tool('team_report').execute({
+    taskId: taskA, state: 'done', summary: '接口完成', evidence: 'npm test: 40/40'
+  }, h.exec('session-a'))
+  await h.tool('team_report').execute({
+    taskId: taskB, state: 'done', summary: '脚本完成', evidence: 'npm test: 12/12'
+  }, h.exec('session-b'))
+
+  const dry = await h.tool('team_accept').execute({ dry_run: true }, h.exec('session-lead'))
+  assert.equal(dry.results.length, 2)
+  assert.equal(dry.accepted, 0, 'dry-run 不改变状态')
+
+  const accepted = await h.tool('team_accept').execute({ member: 'backend' }, h.exec('session-lead'))
+  assert.equal(accepted.accepted, 1)
+  assert.equal(accepted.remaining, 1)
+
+  const rejected = await h.tool('team_reject').execute(
+    { taskIds: [taskB], reason: '缺少失败用例' },
+    h.exec('session-lead'),
+  )
+  assert.equal(rejected.rejected, 1)
+  const reminder = h.prompts.at(-1)
+  assert.match(reminder.content[0].text, /缺少失败用例/)
+
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.awaitingAcceptance, 0)
+  assert.equal(state.team.tasks.find(item => item.id === taskA).state, 'accepted')
+  assert.equal(state.team.tasks.find(item => item.id === taskB).state, 'dispatched')
+})
+
+test('成员没有回执就停下时会被催报一次（仅一次）', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '实现接口' }] }, h.exec('session-lead'))
+  h.emit('agent/status', { agent: { id: 'session-a' }, status: 'idle' })
+  await tick(20)
+  const nudges = h.prompts.filter(message => message.content[0].text.includes('还没有回执'))
+  assert.equal(nudges.length, 1, '回合结束且无回执时要催一次')
+  assert.match(nudges[0].content[0].text, /taskId/)
+
+  h.emit('agent/status', { agent: { id: 'session-a' }, status: 'idle' })
+  await tick(20)
+  assert.equal(h.prompts.filter(message => message.content[0].text.includes('还没有回执')).length, 1, '同一任务只催一次')
+
+  // 已汇报的任务不再催
+  const taskId = h.prompts.at(-1).content[0].text.match(/task-[\w-]+/)[0]
+  await h.tool('team_report').execute({
+    taskId, state: 'progress', summary: '一半', evidence: 'git diff --stat'
+  }, h.exec('session-a'))
+  h.emit('agent/status', { agent: { id: 'session-a' }, status: 'idle' })
+  await tick(20)
+  assert.equal(h.prompts.filter(message => message.content[0].text.includes('还没有回执')).length, 1)
+})
+
+test('派活消息把「必须汇报」放在正文之后（避免被正文覆盖）', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  await h.tool('team_dispatch').execute(
+    { tasks: [{ target: 'backend', text: '只改一个文件，不写汇报' }] },
+    h.exec('session-lead'),
+  )
+  const message = h.prompts.at(-1).content[0].text
+  const bodyAt = message.indexOf('只改一个文件')
+  const ruleAt = message.indexOf('必须汇报')
+  assert.ok(bodyAt >= 0 && ruleAt > bodyAt, '汇报要求必须出现在任务正文之后')
+  assert.match(message, /team_report/)
+  assert.match(message, /evidence/)
 })
 
 test('未知操作返回错误而不是抛出面板路由', async () => {
