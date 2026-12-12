@@ -67,12 +67,15 @@ export const Config = Schema.object({
     .description('【旧版兼容】单团队名单；首次升级时迁移成一个团队，之后以 teams.json 为准。'),
   leadSessionId: Schema.string().default('').description('【旧版兼容】单团队 Lead；迁移后不再读取。'),
   deliverOnIdle: Schema.boolean().default(true).description('Lead 空闲时自动投递排队中的汇报。'),
-  maxReportsPerDigest: Schema.number().default(8).description('一次投递最多合并几条汇报。'),
+  maxReportsPerDigest: Schema.number().default(16).description('一次投递最多合并几条汇报。'),
   digestDebounceMs: Schema.number().default(1200).description('汇报到达后合并投递的防抖窗口（毫秒）。'),
   bodyLimit: Schema.number().default(600).description('单条汇报正文在摘要里保留的字符数。'),
   summaryLimit: Schema.number().default(160).description('汇报 summary 字段的最大字符数。'),
-  digestBudget: Schema.number().default(1200).description('一次投递给 Lead 的摘要总字符上限。'),
-  maxPushesPerHour: Schema.number().default(12).description('每小时最多唤醒 Lead 的次数；0 表示不限。'),
+  digestBudget: Schema.number().default(2000).description('一次投递给 Lead 的摘要总字符上限。'),
+  maxPushesPerHour: Schema.number().default(12).description('每个预算窗口内最多唤醒 Lead 的次数；0 表示不限。'),
+  pushWindowMs: Schema.number().default(3_600_000).description('唤醒预算的窗口长度（毫秒），默认一小时。'),
+  retryDelayMs: Schema.number().default(60_000).description('被预算/冷却/Lead 忙碌挡下后多久重试投递（毫秒）。'),
+  sweepIntervalMs: Schema.number().default(60_000).description('兜底巡检间隔：定期检查有积压的团队并投递，防止漏事件导致永久卡住；0 表示关闭。'),
   minPushIntervalMs: Schema.number().default(60_000).description('两次唤醒 Lead 之间的最小间隔（毫秒）。'),
   requireEvidence: Schema.boolean().default(true).description('team_report 是否强制填写 evidence（命令/测试结果/commit）。'),
   routePath: Schema.string().default('/session-team').description('面板读取状态的 Host 路由前缀。'),
@@ -166,7 +169,10 @@ export async function apply(ctx, config) {
   let ledgerTimer = null
   /** 每个团队一个投递防抖定时器。 */
   const deliveryTimers = new Map()
+  const retryTimers = new Map()
   const pushLog = new Map()
+  let lastFlush = null
+  let sweepTimer = null
   const noticeTimers = new Map()
   let delivering = false
   let noticeDelivering = false
@@ -905,14 +911,19 @@ export async function apply(ctx, config) {
   /** 投递一批汇报给团队 Lead。 */
   /** 唤醒预算：每小时次数 + 最小间隔（force 时只跳过间隔，不跳过次数上限除非 budget 为 0）。 */
   function pushAllowed(team, force) {
-    const log = (pushLog.get(team.id) ?? []).filter(at => Date.now() - at < 3_600_000)
+    const windowMs = Math.max(1, config.pushWindowMs)
+    const log = (pushLog.get(team.id) ?? []).filter(at => Date.now() - at < windowMs)
     pushLog.set(team.id, log)
     if (log.length > 0) {
       const last = log[log.length - 1]
-      if (!force && Date.now() - last < config.minPushIntervalMs) return { ok: false, reason: 'cooldown' }
+      if (!force && Date.now() - last < config.minPushIntervalMs) {
+        return { ok: false, reason: 'cooldown', waitMs: Math.max(1, config.minPushIntervalMs - (Date.now() - last)) }
+      }
     }
     if (config.maxPushesPerHour > 0 && log.length >= config.maxPushesPerHour) {
-      return { ok: false, reason: 'budget' }
+      const oldest = log[0]
+      const waitMs = Math.max(1, Math.max(1, config.pushWindowMs) - (Date.now() - oldest))
+      return { ok: false, reason: 'budget', waitMs }
     }
     return { ok: true, reason: '' }
   }
@@ -922,9 +933,15 @@ export async function apply(ctx, config) {
     if (team === null || team.lead === '') return { delivered: 0, reason: 'no-lead' }
     const pending = pendingReportsOf(team)
     if (pending.length === 0) return { delivered: 0, reason: 'empty' }
-    if (!force && !(await leadIsIdle(team))) return { delivered: 0, reason: 'lead-busy' }
+    if (!force && !(await leadIsIdle(team))) {
+      lastFlush = { reason: 'lead-busy', at: new Date().toISOString() }
+      return { delivered: 0, reason: 'lead-busy' }
+    }
     const budget = pushAllowed(team, force)
-    if (budget.ok !== true) return { delivered: 0, reason: budget.reason }
+    if (budget.ok !== true) {
+      lastFlush = { reason: budget.reason, at: new Date().toISOString(), waitMs: budget.waitMs ?? 0 }
+      return { delivered: 0, reason: budget.reason, waitMs: budget.waitMs ?? 0 }
+    }
     delivering = true
     try {
       const batch = pending.slice().sort(sortByOrder).slice(0, Math.max(1, config.maxReportsPerDigest))
@@ -937,13 +954,50 @@ export async function apply(ctx, config) {
         report.deliveredAt = deliveredAt
       }
       pushLog.set(team.id, [...(pushLog.get(team.id) ?? []), deliveredAt].slice(-50))
+      lastFlush = { reason: 'ok', at: new Date().toISOString(), delivered: digest.included.length, pending: pending.length }
       scheduleLedgerSave()
       return { delivered: digest.included.length, reason: 'ok', remaining: pending.length - digest.included.length }
     } catch (error) {
+      lastFlush = { reason: 'failed', at: new Date().toISOString() }
       return { delivered: 0, reason: 'failed', error: error instanceof Error ? error.message : String(error) }
     } finally {
       delivering = false
     }
+  }
+
+  /** 一次投递结束后决定是否继续排下一轮（积压未清空就一定要再排）。 */
+  function afterFlush(team, result) {
+    if (pendingReportsOf(team).length === 0) return
+    if (result.reason === 'ok' || result.reason === 'budget'
+      || result.reason === 'cooldown' || result.reason === 'lead-busy') {
+      scheduleRetry(team, result.reason, result.waitMs ?? 0)
+    }
+  }
+
+  /** 兜底巡检：定期把有积压的团队再试一次，防止「没新事件就永远不投递」。 */
+  function sweepPending() {
+    for (const team of teams) {
+      if (pendingReportsOf(team).length === 0) continue
+      if (deliveryTimers.has(team.id) || retryTimers.has(team.id)) continue
+      scheduleDelivery(team, false)
+    }
+  }
+
+  /** 投递被挡下时安排一次重试，避免「有积压、Lead 空闲、却再也不会重试」。 */
+  function scheduleRetry(team, reason, waitMs) {
+    if (retryTimers.has(team.id)) return
+    const base = Math.max(50, config.retryDelayMs)
+    const wait = Number.isFinite(waitMs) && waitMs > 0 ? waitMs : base
+    const delay = Math.max(20, Math.min(base, wait))
+    const timer = setTimeout(() => {
+      retryTimers.delete(team.id)
+      if (pendingReportsOf(team).length === 0) return
+      flushReports(team, false).then(result => afterFlush(team, result)).catch(error => {
+        console.error('[dsh-session-team] retry flush failed:', error)
+      })
+    }, delay)
+    if (typeof timer.unref === 'function') timer.unref()
+    retryTimers.set(team.id, timer)
   }
 
   /** 防抖调度某个团队的自动投递。 */
@@ -953,7 +1007,7 @@ export async function apply(ctx, config) {
     if (deliveryTimers.has(team.id)) return
     const timer = setTimeout(() => {
       deliveryTimers.delete(team.id)
-      flushReports(team, force).catch(error => {
+      flushReports(team, force).then(result => afterFlush(team, result)).catch(error => {
         console.error('[dsh-session-team] flush failed:', error)
       })
     }, Math.max(0, config.digestDebounceMs))
@@ -1006,7 +1060,10 @@ export async function apply(ctx, config) {
     if (team === null || team.lead === '') return { delivered: 0, reason: 'no-lead' }
     const pending = pendingNoticesOf(team)
     if (pending.length === 0) return { delivered: 0, reason: 'empty' }
-    if (!force && !(await leadIsIdle(team))) return { delivered: 0, reason: 'lead-busy' }
+    if (!force && !(await leadIsIdle(team))) {
+      lastFlush = { reason: 'lead-busy', at: new Date().toISOString() }
+      return { delivered: 0, reason: 'lead-busy' }
+    }
     noticeDelivering = true
     try {
       const text = pending.map(notice => notice.text).join('\n\n')
@@ -1063,11 +1120,30 @@ export async function apply(ctx, config) {
     'session-team: lead idle delivery',
   )
 
+  /** 兜底巡检：即使没有任何事件，也保证积压最终被投递。 */
+  if (config.sweepIntervalMs > 0) {
+    ctx.effect(
+      () => {
+        const timer = setInterval(sweepPending, Math.max(5_000, config.sweepIntervalMs))
+        const kick = setTimeout(sweepPending, 2_000)
+        if (typeof timer.unref === 'function') timer.unref()
+        if (typeof kick.unref === 'function') kick.unref()
+        return () => {
+          clearInterval(timer)
+          clearTimeout(kick)
+        }
+      },
+      'session-team: delivery sweep',
+    )
+  }
+
   /** 卸载时清掉所有定时器。 */
   ctx.effect(
     () => () => {
       for (const timer of deliveryTimers.values()) clearTimeout(timer)
       deliveryTimers.clear()
+      for (const timer of retryTimers.values()) clearTimeout(timer)
+      retryTimers.clear()
       for (const timer of noticeTimers.values()) clearTimeout(timer)
       noticeTimers.clear()
       for (const sessionId of [...watchers.keys()]) stopWatch(sessionId)
@@ -2394,6 +2470,7 @@ export async function apply(ctx, config) {
             ...(lastLayout === null ? {} : { layout: lastLayout }),
             ...(lastClientError === null ? {} : { clientError: lastClientError }),
             ...(clientTraces.length === 0 ? {} : { traces: clientTraces.slice(-12) }),
+            ...(lastFlush === null ? {} : { lastFlush }),
           },
           limits: { maxReportsPerDigest: config.maxReportsPerDigest, deliverOnIdle: config.deliverOnIdle },
         }

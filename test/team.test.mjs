@@ -1241,6 +1241,76 @@ test('摘要末尾带验收纪律提醒', async () => {
   assert.match(text, /验收/)
 })
 
+test('预算挡下后会自动重试，积压不会永久卡住', async () => {
+  const h = await harness({
+    ...TEAM,
+    maxPushesPerHour: 1,
+    pushWindowMs: 400,
+    retryDelayMs: 50,
+    minPushIntervalMs: 0,
+    maxReportsPerDigest: 1,
+    deliverOnIdle: true,
+    digestDebounceMs: 0,
+  })
+  h.setStatus('session-lead', { active: true, running: false })
+  for (const [index, sessionId] of ['session-a', 'session-b'].entries()) {
+    await h.tool('team_report').execute({
+      taskId: 'adhoc', state: 'done', summary: `第 ${index + 1} 条`, evidence: 'npm test: 1/1'
+    }, h.exec(sessionId))
+  }
+  h.emit('agent/status', { agent: { id: 'session-lead' }, status: 'idle' })
+  await tick(60)
+  assert.equal(h.prompts.length, 1, '第一次投递成功')
+  const afterFirst = await h.callRoute('/session-team/state')
+  assert.equal(afterFirst.team.pendingReports, 1, '预算用完时还剩 1 条')
+  assert.equal(afterFirst.debug.lastFlush.reason, 'budget')
+
+  // 等预算窗口滑过 + 重试定时器触发
+  await tick(600)
+
+
+  assert.equal(h.prompts.length, 2, '窗口滑过后应自动补投，而不是永久卡住')
+  const finalState = await h.callRoute('/session-team/state')
+  assert.equal(finalState.team.pendingReports, 0)
+})
+
+test('Lead 忙碌时投递会被挡下并安排重试', async () => {
+  const h = await harness({
+    ...TEAM, deliverOnIdle: true, digestDebounceMs: 0, retryDelayMs: 40, minPushIntervalMs: 0,
+  })
+  h.setStatus('session-lead', { active: true, running: true })
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'done', summary: '完成', evidence: 'npm test: 1/1'
+  }, h.exec('session-a'))
+  await tick(20)
+  assert.equal(h.prompts.length, 0, 'Lead 运行中不得投递')
+  const busy = await h.callRoute('/session-team/state')
+  assert.equal(busy.debug.lastFlush.reason, 'lead-busy')
+
+  h.setStatus('session-lead', { active: true, running: false })
+  await tick(80)
+  assert.equal(h.prompts.length, 1, '重试应在 Lead 空闲后补投')
+})
+
+test('兜底巡检：重启后没有任何事件也会把积压投出去', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'session-team-sweep-'))
+  const first = await harness({ ...TEAM, deliverOnIdle: false }, { stateDir: dir })
+  await first.tool('team_report').execute({
+    taskId: 'adhoc', state: 'done', summary: '重启前的积压', evidence: 'npm test: 1/1'
+  }, first.exec('session-a'))
+  await tick(600)
+  assert.equal(first.prompts.length, 0, 'deliverOnIdle 关闭时不推送')
+  assert.equal((await first.callRoute('/session-team/state')).team.pendingReports, 1)
+
+  // 重启：新的插件实例只从台账恢复积压，没有任何事件触发
+  const second = await harness({ ...TEAM, deliverOnIdle: true, sweepIntervalMs: 5_000 }, { stateDir: dir })
+  second.setStatus('session-lead', { active: true, running: false })
+  await tick(3_000)
+  assert.equal(second.prompts.length, 1, '兜底巡检应把积压投出去')
+  assert.equal((await second.callRoute('/session-team/state')).team.pendingReports, 0)
+  await rm(dir, { recursive: true, force: true })
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {
