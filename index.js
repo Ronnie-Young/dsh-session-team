@@ -896,6 +896,9 @@ export async function apply(ctx, config) {
     lines.push(remaining > 0
       ? `（还有 ${remaining} 条：用 team_collect 继续读；要看完整细节用 team_collect { ids: [\"report-…\"] }。）`
       : '（这是当前全部待处理汇报。不要逐条回复汇报者；需要安排下一步时用 team_dispatch。）')
+    // 验收纪律：每次读汇报都提醒一次，避免 Lead 读完就忘。
+    lines.push('（验收：读完本批汇报后，合格的用 team_accept 通过（可先 dry_run 看清单），'
+      + '不合格的用 team_reject 打回并写原因。任务不会自己关闭。）')
     return { text: lines.join('\n'), included }
   }
 

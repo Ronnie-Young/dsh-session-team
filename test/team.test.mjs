@@ -1227,6 +1227,20 @@ test('派活消息把「必须汇报」放在正文之后（避免被正文覆�
   assert.match(message, /evidence/)
 })
 
+test('摘要末尾带验收纪律提醒', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  h.setStatus('session-lead', { active: true, running: false })
+  await h.tool('team_report').execute({
+    taskId: 'adhoc', state: 'done', summary: '完成', evidence: 'npm test: 1/1'
+  }, h.exec('session-a'))
+  const flushed = await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
+  assert.equal(flushed.ok, true)
+  const text = h.prompts.at(-1).content[0].text
+  assert.match(text, /team_accept/)
+  assert.match(text, /team_reject/)
+  assert.match(text, /验收/)
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {
