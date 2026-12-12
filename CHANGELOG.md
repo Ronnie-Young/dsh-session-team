@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布（行为变更，待定版本号）
+## 0.2.0 — 2026-12-12
 
 **汇报契约**
 - `team_report` 改为结构化信封：`taskId / state / summary / evidence` 必填，`changed[] / risks[] / needsDecision / body` 可选；`evidence` 缺失直接拒收；
