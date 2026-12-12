@@ -334,7 +334,7 @@ test('Config 提供可用的默认值', () => {
 test('注册工具：编排/验收类给 Lead，汇报类给成员', async () => {
   const h = await harness(TEAM)
   assert.deepEqual(h.tools.map(definition => definition.name).sort(),
-    ['team_accept', 'team_collect', 'team_context', 'team_dispatch', 'team_doc', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster'])
+    ['team_accept', 'team_ask', 'team_collect', 'team_context', 'team_dispatch', 'team_doc', 'team_models', 'team_recover', 'team_reject', 'team_report', 'team_roster', 'team_summary'])
 })
 
 test('工具可见性按角色分流：Lead 看编排类，成员只看汇报', async () => {
@@ -347,6 +347,8 @@ test('工具可见性按角色分流：Lead 看编排类，成员只看汇报', 
   }
   assert.equal(h.whenOf('team_report')(memberContext), true)
   assert.equal(h.whenOf('team_report')(leadContext), false)
+  assert.equal(h.whenOf('team_ask')(memberContext), true)
+  assert.equal(h.whenOf('team_ask')(leadContext), false)
 })
 
 test('汇报按阶段排序，且只在 Lead 空闲时成批投递', async () => {
@@ -1604,6 +1606,80 @@ test('批量通过：一次验收多个任务，并尊重文档口', async () =>
   assert.equal(forced.ok, true)
   assert.equal(forced.accepted, 2)
   assert.equal(forced.remaining, 0)
+})
+
+test('DoD 清单：未逐项确认时拒绝验收', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const d = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '改登录页', dod: ['只改 login.wxml', '测试 exit=0'] }],
+  }, h.exec('session-lead'))
+  const taskId = d.results[0].taskId
+  assert.match(h.prompts[0].content[0].text, /验收项/)
+
+  await h.tool('team_report').execute({
+    taskId, state: 'done', summary: '改完', evidence: 'x', checked: ['只改 login.wxml'],
+  }, h.exec('session-a'))
+  const refused = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'accept-tasks', taskIds: [taskId] },
+  })
+  assert.equal(refused.ok, false)
+  assert.match(String(refused.error?.message ?? refused.error), /验收清单/)
+
+  await h.tool('team_report').execute({
+    taskId, state: 'done', summary: '补全', evidence: 'y',
+    checked: ['只改 login.wxml', '测试 exit=0'],
+  }, h.exec('session-a'))
+  const ok = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'accept-tasks', taskIds: [taskId] },
+  })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.accepted, 1)
+})
+
+test('成员提问进入摘要队列，优先级高于普通完成', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, maxReportsPerDigest: 5 })
+  const d = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '任务' }] }, h.exec('session-lead'))
+  const taskId = d.results[0].taskId
+  await h.tool('team_report').execute({ taskId, state: 'done', summary: '完成', evidence: 'x' }, h.exec('session-a'))
+  const asked = await h.tool('team_ask').execute({ taskId, question: '登录接口要不要兼容旧版本？', options: ['要', '不要'] }, h.exec('session-a'))
+  assert.equal(asked.queued, true)
+
+  h.setStatus('session-lead', { active: true, running: false })
+  await h.callRoute('/session-team/action', { method: 'POST', body: { kind: 'flush' } })
+  const text = h.prompts.at(-1).content[0].text
+  assert.ok(text.indexOf('登录接口要不要') < text.indexOf('完成'), '提问排在完成之前')
+  assert.match(text, /候选答案/)
+})
+
+test('导出周报包含摘要与任务记录', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const d = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '导出任务' }] }, h.exec('session-lead'))
+  await h.tool('team_report').execute({
+    taskId: d.results[0].taskId, state: 'done', summary: '结论', evidence: '证据', changed: ['pages/a.wxml'],
+  }, h.exec('session-a'))
+  const exported = await h.callRoute('/session-team/export')
+  assert.equal(exported.ok, true)
+  assert.match(exported.markdown, /团队摘要/)
+  assert.match(exported.markdown, /pages\/a.wxml/)
+  assert.match(exported.markdown, /结论/)
+})
+
+test('并行冲突检测：两人改同一文件会被标出', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const d = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: 'A' }, { target: 'qa', text: 'B' }],
+  }, h.exec('session-lead'))
+  const [idA, idB] = d.results.map(item => item.taskId)
+  await h.tool('team_report').execute({
+    taskId: idA, state: 'done', summary: 'A', evidence: 'x', changed: ['pages/login.wxml'],
+  }, h.exec('session-a'))
+  await h.tool('team_report').execute({
+    taskId: idB, state: 'done', summary: 'B', evidence: 'y', changed: ['pages/login.wxml'],
+  }, h.exec('session-b'))
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.conflicts.length, 1)
+  assert.deepEqual(state.team.conflicts[0].paths, ['pages/login.wxml'])
+  assert.match((await h.tool('team_summary').execute({}, h.exec('session-lead'))).text, /并行冲突/)
 })
 
 test('未知操作返回错误而不是抛出面板路由', async () => {

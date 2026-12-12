@@ -232,6 +232,11 @@ window.__ModuleLoader__.load({
       context: '团队约定',
       contextHint: '目录、构建/测试命令、禁止改动等；新成员首次派活时自动附带。',
       saveContext: '保存约定',
+      conflicts: '并行冲突',
+      dodTitle: '验收项',
+      askQuestion: '提问',
+      exportMd: '导出周报',
+      filterTasks: '筛选',
       taskStale: '待恢复',
       taskDone: '已完成',
       taskAwaiting: '待验收',
@@ -466,6 +471,11 @@ window.__ModuleLoader__.load({
       context: 'Team conventions',
       contextHint: 'Paths, build/test commands, forbidden changes; attached automatically on the first dispatch.',
       saveContext: 'Save conventions',
+      conflicts: 'Conflicts',
+      dodTitle: 'Definition of done',
+      askQuestion: 'Ask',
+      exportMd: 'Export report',
+      filterTasks: 'Filter',
       taskStale: 'Needs recovery',
       taskDone: 'Done',
       taskBlocked: 'Blocked',
@@ -722,6 +732,7 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-task-dod{margin-top:2px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);word-break:break-word}
 .stm-task-verify{margin-top:2px;font-size:11.5px;color:var(--dsw-alias-state-success-primary,#15803d);word-break:break-word}
 .stm-task-verify-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
 .stm-task-doc{margin-top:2px;font-size:11.5px;color:var(--dsw-alias-state-warn-primary,#b45309)}
@@ -729,6 +740,7 @@ window.__ModuleLoader__.load({
 .stm-task-urgency{margin-top:2px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-state-error-primary,#dc2626)}
 .stm-task-urgency-correction{color:var(--dsw-alias-state-warn-primary,#b45309)}
 .stm-task-evidence{margin-top:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);word-break:break-word}
+.stm-meta-conflict{color:var(--dsw-alias-state-error-primary,#dc2626);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 12%,transparent)}
 .stm-meta-accept{color:var(--dsw-alias-state-warn-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 14%,transparent)}
 .stm-batch-head,.stm-batch-row{display:grid;grid-template-columns:1.4fr 1fr 90px;gap:8px;align-items:center}
 .stm-batch-head{padding:0 4px 6px;font-size:11px;letter-spacing:.03em;text-transform:uppercase;font-weight:600;color:var(--dsw-alias-label-secondary)}
@@ -2391,6 +2403,11 @@ window.__ModuleLoader__.load({
                         + (task.degraded === true ? `（${t('degradedTo')}）` : '')
                         + (task.urgencyReason !== '' ? ` · ${task.urgencyReason}` : ''))
                       : null,
+                    Array.isArray(task.dod) && task.dod.length > 0
+                      ? h('div', { className: 'stm-task-dod' },
+                        `${t('dodTitle')}：${task.dod.map(item =>
+                          `${(Array.isArray(task.checked) ? task.checked : []).includes(item) ? '✓' : '□'} ${item}`).join(' · ')}`)
+                      : null,
                     task.verify !== null && task.verify !== undefined
                       ? h('div', { className: `stm-task-verify stm-task-verify-${task.verify.ok === true ? 'ok' : 'bad'}` },
                         task.verify.ok === true
@@ -3303,6 +3320,10 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stm-topbar-meta' },
                 h('span', { className: 'stm-meta-chip' }, `${t('members')} ${team.members.length}`),
                 h('span', { className: 'stm-meta-chip stm-meta-tasks' }, `${t('openTasks')} ${openTaskCount}`),
+                Array.isArray(team.conflicts) && team.conflicts.length > 0
+                  ? h('span', { className: 'stm-meta-chip stm-meta-conflict', title: team.conflicts.map(pair => `${pair.names[0]} / ${pair.names[1]}: ${pair.paths.join(', ')}`).join('\n') },
+                    `${t('conflicts')} ${team.conflicts.length}`)
+                  : null,
                 Number(team.docPending ?? 0) > 0
                   ? h('span', { className: 'stm-meta-chip' }, `${t('docPending')} ${team.docPending}`)
                   : null,
@@ -3320,6 +3341,24 @@ window.__ModuleLoader__.load({
               )
             ),
             h('div', { className: 'stm-topbar-actions' },
+              h(Button, {
+                ghost: true,
+                onClick: () => {
+                  const url = `${(state?.routePath ?? '/session-team')}/export?team=${encodeURIComponent(team.id)}&hours=24`
+                  fetch(url).then(response => response.json()).then(payload => {
+                    if (payload?.ok !== true) {
+                      onNotice(`${t('failed')}: ${payload?.error ?? ''}`)
+                      return
+                    }
+                    const blob = new Blob([payload.markdown], { type: 'text/markdown;charset=utf-8' })
+                    const link = document.createElement('a')
+                    link.href = URL.createObjectURL(blob)
+                    link.download = `${team.name}-报告.md`
+                    link.click()
+                    setTimeout(() => URL.revokeObjectURL(link.href), 2000)
+                  }).catch(() => onNotice(`${t('failed')}: export`))
+                }
+              }, t('exportMd')),
               h(Button, { ghost: true, onClick: onBack, title: t('tipBack') }, t('back')),
               h(MenuButton, {
                 title: t('menuMore'),

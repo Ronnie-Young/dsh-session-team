@@ -46,7 +46,7 @@ DSH 自带的 `subagent` / Team 任务板是“当前会话的子代理”。这
 1. 侧栏点「项目团队」图标 → **团队列表**；
 2. 「新建项目团队」：填工作目录（绝对路径，输入框带工作区路径下拉提示）、团队名，逐行填成员名 / 角色 / 阶段 / 模型，勾一个 Lead → 创建；插件会新建会话、设模型、把标题改成 `团队名 · 成员名`；
 3. 点进团队 → **团队详情**：成员状态/模型、改角色与模型、设 Lead、成员卡片左下「**＋ 添加角色**」新建智能体角色（=新建 session，可一次加多行、逐行选模型与 Agent 模式）、从已有会话加入、给成员派活、任务与恢复、汇报；
-4. Lead 工具：`team_roster`（看全员状态）、`team_dispatch`（派活，返回任务编号）、`team_collect`（读待处理汇报，或按 `ids` 回取完整原文）、`team_models`（列/换模型）、`team_recover`（恢复被中断的任务）、`team_accept` / `team_reject`（验收或打回，支持按成员批量）、`team_doc`（文档角色：领工单、登记更新）、`team_context`（读团队约定）；普通成员工具：`team_report`（结构化汇报）。
+4. Lead 工具：`team_roster`（看全员状态）、`team_dispatch`（派活，返回任务编号）、`team_collect`（读待处理汇报，或按 `ids` 回取完整原文）、`team_models`（列/换模型）、`team_recover`（恢复被中断的任务）、`team_accept` / `team_reject`（验收或打回，支持按成员批量）、`team_doc`（文档角色：领工单、登记更新）、`team_context`（读团队约定）、`team_summary`（按小时窗口生成摘要）；普通成员工具：`team_report`（结构化汇报）。
 
 ### 团队约定与自动验证（0.3 起）
 
@@ -57,7 +57,9 @@ DSH 自带的 `subagent` / Team 任务板是“当前会话的子代理”。这
 
 - 派活支持 `after: [taskId…]`，前置未验收时任务挂起，验收后自动放行；
 - `maxOpenPerMember`（默认 3）限制每人同时在手任务，超出留在出站队列；
-- `cancel-task` / `reassign-task` 可止损或换人。
+- `cancel-task` / `reassign-task` 可止损或换人；
+- `dod: [...]` 验收清单 + `checked` 逐项确认，未确认默认拒绝验收；
+- `template: "<名字>"` 展开团队模板。
 
 ### 文档口（0.3 起）
 
