@@ -1254,7 +1254,8 @@ test('团队上下文：首次派活注入，之后可用 team_context 读取', 
 
   await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '第二个任务' }] }, h.exec('session-lead'))
   const later = h.prompts.filter(m => m.content[0].text.includes('第二个任务')).at(-1)
-  assert.equal(later.content[0].text.includes('团队约定'), false, '只在首次注入')
+  assert.equal(later.content[0].text.includes('只改 packages/web'), false, '完整规则只在首次注入')
+  assert.match(later.content[0].text, /team_context/, '之后每张卡带一行提示')
 
   const view = await h.tool('team_context').execute({}, h.exec('session-a'))
   assert.match(view.context, /packages\/web/)

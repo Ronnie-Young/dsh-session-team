@@ -1483,10 +1483,13 @@ export async function apply(ctx, config) {
     const stopNote = urgency === 'stop'
       ? '先停下手上正在做的事，按本卡执行；如有冲突，以本卡为准。\n'
       : ''
+    const contextHint = typeof team.context === 'string' && team.context.trim() !== ''
+      ? '（团队约定见 team_context：不确定目录/命令/禁区就先读一遍再动手。）\n'
+      : ''
     const dod = Array.isArray(task.dod) && task.dod.length > 0
       ? `验收项（汇报时逐项在 checked 里列出已完成的）：\n${task.dod.map((item, i) => `${i + 1}. ${item}`).join('\n')}\n`
       : ''
-    return `${head}${stopNote}${task.text}\n${dod}`
+    return `${head}${stopNote}${task.text}\n${contextHint}${dod}`
       + '---\n'
       + `【必须汇报】任务编号 ${task.id}。本回合结束前用 team_report 回执：taskId=${task.id}、`
       + 'state=done|blocked|progress、summary（≤' + config.summaryLimit + ' 字）、'
