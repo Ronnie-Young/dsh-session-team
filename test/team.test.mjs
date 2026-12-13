@@ -1424,6 +1424,32 @@ test('模板：保存后可被派活引用', async () => {
   assert.deepEqual(removed.templates, [])
 })
 
+test('冷会话也能派活：不要求 agentAvailable', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  // 模拟会话未加载：active=false, running=false
+  h.setStatus('session-a', { active: false, running: false })
+  const r = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: '冷会话任务' }] }, h.exec('session-lead'))
+  assert.equal(r.results[0].sent, true, '冷会话应立即投递')
+  assert.equal(r.results[0].state, 'dispatched')
+  assert.equal(h.prompts.length, 1)
+})
+
+test('待验收任务不会把成员 WIP 堵死', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, maxOpenPerMember: 1 })
+  // 先制造 3 个待验收任务
+  const first = await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: 'A' }, { target: 'backend', text: 'B' }, { target: 'backend', text: 'C' }],
+  }, h.exec('session-lead'))
+  // 一次只发一条合并消息；逐个报完成，变成 awaiting-acceptance
+  for (const item of first.results) {
+    await h.tool('team_report').execute({ taskId: item.taskId, state: 'done', summary: 'done', evidence: 'x' }, h.exec('session-a'))
+  }
+  const next = await h.tool('team_dispatch').execute({ tasks: [{ target: 'backend', text: 'D' }] }, h.exec('session-lead'))
+  assert.equal(next.results[0].sent, true, '待验收不占用 WIP，新任务仍可下发')
+  await tick(20)
+  assert.ok(h.prompts.some(m => m.content[0].text.includes('D')), '新任务应已投递')
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {

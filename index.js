@@ -518,12 +518,15 @@ export async function apply(ctx, config) {
   }
 
   /** 某个团队的 Lead 是否活着且空闲。 */
-  /** 会话是否空闲；未知状态按空闲处理（交给 DSH 队列兜底）。 */
+  /**
+   * 会话是否可投递：只有「正在跑」才需要等；冷会话（未加载）照样能接收，
+   * DSH 会在收到消息时把它唤醒。未知状态按可投递处理。
+   */
   async function sessionIdle(sessionId) {
     const summaries = await sessionSummaries()
     const summary = summaries?.get(sessionId)
     if (summary === undefined) return true
-    return summary.agentAvailable === true && summary.running !== true
+    return summary.running !== true
   }
 
   async function leadIsIdle(team) {
@@ -1363,8 +1366,11 @@ export async function apply(ctx, config) {
   // ---- 派活 ----
 
   const OPEN_TASK_STATES = new Set(['queued', 'outbox', 'waiting', 'dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'])
-  /** 正在占用成员 WIP 的状态（排队不算，还没交到成员手上）。 */
-  const ACTIVE_TASK_STATES = new Set(['dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected', 'blocked'])
+  /**
+   * 正在占用成员 WIP 的状态：已经交到手上、还没交回结果的。
+   * 待验收/已阻塞/排队的任务不算——否则没人验收时会把成员彻底堵死。
+   */
+  const ACTIVE_TASK_STATES = new Set(['dispatched', 'paused', 'running', 'rejected'])
   const isOpenTask = task => OPEN_TASK_STATES.has(task.state)
 
   /** 在团队目录执行验证命令，返回是否通过。 */
@@ -1668,7 +1674,7 @@ export async function apply(ctx, config) {
             assignment.state = 'dispatched'
             assignment.sentAt = Date.now()
             scheduleLedgerSave()
-            results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id, urgency: assignment.urgency, degraded: admitted.degraded })
+            results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id, urgency: assignment.urgency, degraded: admitted.degraded, sent: true })
           } catch (error) {
             assignment.state = 'outbox'
             scheduleLedgerSave()
@@ -1685,9 +1691,25 @@ export async function apply(ctx, config) {
         results.push({ sessionId: member.sessionId, name: member.name, ok: true, error: '', taskId: assignment.id, urgency: assignment.urgency, degraded: admitted.degraded })
       }
     }
-    // 立刻尝试一次：成员空闲就把本次派活合并成一条发出去；忙则留下等空闲/巡检。
+    // 立刻尝试一次：成员可投递就把本次派活合并成一条发出去；正在跑则留在队列等空闲/巡检。
     await flushOutboxes(team)
     if (outboxOf(team, '').length > 0) scheduleOutboxFlush(team)
+    // 标注真实结果：sent=false 表示还在出站队列（成员正在跑或达到 WIP 上限）。
+    for (const result of results) {
+      if (result.ok !== true) continue
+      const task = assignments.find(candidate => candidate.id === result.taskId)
+      if (task === undefined) continue
+      if (result.waiting !== undefined) {
+        result.state = 'waiting'
+        result.sent = false
+        continue
+      }
+      result.state = task.state
+      result.sent = task.state === 'dispatched' || task.state === 'running'
+      if (result.sent !== true && task.state === 'queued') {
+        result.queuedReason = '成员正在执行上一轮，已进入出站队列，空闲后自动下发'
+      }
+    }
     return results
   }
 
