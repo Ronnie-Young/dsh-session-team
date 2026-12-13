@@ -79,6 +79,8 @@ export const Config = Schema.object({
   maxOpenPerMember: Schema.number().default(3).description('每个成员同时在手（未验收）的任务上限；超出时新任务留在出站队列，形成背压。'),
   verifyCommand: Schema.string().default('').description('团队级验证命令（如 "npm test"）：成员报 done 时插件自动执行，结果作为证据附上。'),
   verifyTimeoutMs: Schema.number().default(120_000).description('验证命令超时（毫秒）。'),
+  changeBroadcast: Schema.boolean().default(true).description('有人改了某文件时，是否通知任务正文里提到该文件的成员。'),
+  changeBroadcastWindowMs: Schema.number().default(600_000).description('同一条变更的广播节流窗口（毫秒）。'),
   standupHour: Schema.number().default(20).description('每天几点发站会摘要（0-23 本地小时）；-1 表示关闭。'),
   dodGate: Schema.boolean().default(true).description('有 DoD 清单的任务，未逐项确认时是否拒绝验收。'),
   checkpointMinutes: Schema.number().default(30).description('长任务多久没有汇报就催一次 progress；0 表示关闭。'),
@@ -486,7 +488,18 @@ export async function apply(ctx, config) {
     }
   }
 
-  /** 一个成员的显示状态。 */
+  /** 精确状态缓存：/state 会被面板高频轮询，缓存 3 秒避免每次问全队。 */
+  const stateCache = new Map()
+  async function cachedSessionState(sessionId, signal) {
+    const now = Date.now()
+    const hit = stateCache.get(sessionId)
+    if (hit !== undefined && now - hit.at < 3_000) return hit.value
+    const value = await sessionState(sessionId, signal)
+    if (value !== null) stateCache.set(sessionId, { at: now, value })
+    return value
+  }
+
+  /** 一个成员的显示状态（含「等待你处理」：审批或提问）。 */
   async function memberState(sessionId, summaries, signal) {
     const summary = summaries?.get(sessionId)
     const base = {
@@ -495,8 +508,12 @@ export async function apply(ctx, config) {
       pendingInput: [],
       queued: 0,
     }
-    if (!base.active) return base
-    const exact = await sessionState(sessionId, signal)
+    if (base.active) {
+      const exact = await cachedSessionState(sessionId, signal)
+      return exact ?? base
+    }
+    // 冷会话虽然读不到 pendingInput，但仍尝试一次（DSH 若已加载会有值）。
+    const exact = await cachedSessionState(sessionId, signal)
     return exact ?? base
   }
 
@@ -1497,6 +1514,53 @@ export async function apply(ctx, config) {
       + '即使只做了一部分也要报 progress。不要直接给 Lead 发消息。\n'
   }
 
+  /** 变更广播：有人改了某文件时，通知任务正文里提到该文件的成员（去重、限流）。 */
+  const changeBroadcastLog = new Map()
+  async function broadcastChange(team, task, paths) {
+    if (config.changeBroadcast !== true) return 0
+    if (!Array.isArray(paths) || paths.length === 0) return 0
+    const windowMs = Math.max(10_000, config.changeBroadcastWindowMs)
+    const key = `${team.id}:${paths.join('|')}`
+    const last = changeBroadcastLog.get(key) ?? 0
+    if (Date.now() - last < windowMs) return 0
+    changeBroadcastLog.set(key, Date.now())
+
+    const openStates = new Set(['queued', 'outbox', 'waiting', 'dispatched', 'running'])
+    const affected = new Map()
+    for (const other of assignments) {
+      if (other.teamId !== team.id) continue
+      if (other.sessionId === task.sessionId) continue
+      if (!openStates.has(other.state)) continue
+      const text = `${other.subject}\n${other.text}`
+      const hit = paths.find(path => text.includes(path))
+      if (hit === undefined) continue
+      const member = team.members.find(candidate => candidate.sessionId === other.sessionId)
+      if (member === undefined) continue
+      affected.set(member.sessionId, { member, path: hit })
+    }
+    let sent = 0
+    for (const { member, path } of [...affected.values()].slice(0, 5)) {
+      try {
+        const subject = otherSubjectFor(team, member.sessionId)
+        await promptSession(member.sessionId,
+          `[变更通知] ${task.name} 刚改了 ${path}`
+          + (subject === '' ? '。' : `，你手上的「${subject}」可能受影响，注意冲突。`),
+          'queue', idleSignal())
+        sent += 1
+      } catch { /* 忽略 */ }
+    }
+    if (sent > 0) scheduleLedgerSave()
+    return sent
+  }
+
+  /** 取某成员当前在手任务的标题（给变更广播用）。 */
+  function otherSubjectFor(team, sessionId) {
+    const task = assignments.find(candidate => candidate.teamId === team.id
+      && candidate.sessionId === sessionId
+      && ['dispatched', 'running', 'queued', 'waiting'].includes(candidate.state))
+    return task === undefined ? '' : task.subject
+  }
+
   /** 前置任务通过后，放行等待中的后续任务。 */
   function releaseDependents(team) {
     let released = 0
@@ -2401,6 +2465,12 @@ export async function apply(ctx, config) {
         appendReportRecord(report)
         archiveOldReports()
         linkReportToAssignment(team, report)
+        if (state === 'done' && changed.length > 0) {
+          const linked = assignments.find(candidate => candidate.id === report.taskId)
+          if (linked !== undefined) {
+            broadcastChange(team, linked, changed).catch(() => { /* 忽略 */ })
+          }
+        }
         scheduleLedgerSave()
         if (pushable) scheduleDelivery(team, false)
         return {
@@ -3085,8 +3155,9 @@ export async function apply(ctx, config) {
       async function teamDetail(team, signal) {
         const summaries = await sessionSummaries(signal)
         const members = []
-        for (const member of team.members) {
-          const state = await memberState(member.sessionId, summaries, signal)
+        const memberStates = await Promise.all(team.members.map(member => memberState(member.sessionId, summaries, signal)))
+        for (const [index, member] of team.members.entries()) {
+          const state = memberStates[index]
           members.push({
             sessionId: member.sessionId,
             name: member.name,
@@ -3097,6 +3168,8 @@ export async function apply(ctx, config) {
             running: state?.running ?? false,
             queued: state?.queued ?? 0,
             pendingInput: state?.pendingInput ?? [],
+            waiting: (state?.pendingInput ?? []).includes('approval') ? 'approval'
+              : (state?.pendingInput ?? []).includes('question') ? 'question' : '',
             model: await memberModel(member.sessionId, signal),
             unread: pendingReportsOf(team).filter(report => report.sessionId === member.sessionId).length,
           })
@@ -3146,6 +3219,9 @@ export async function apply(ctx, config) {
           openTasks: teamTasks.filter(isOpenTask).length,
           awaitingAcceptance: teamTasks.filter(task => task.state === 'awaiting-acceptance').length,
           outboxQueued: teamTasks.filter(task => task.state === 'queued').length,
+          waitingCount: members.filter(member => member.waiting !== '').length,
+          waitingDetails: members.filter(member => member.waiting !== '')
+            .map(member => ({ name: member.name, kind: member.waiting })),
           docOwner: team.docOwner,
           context: team.context ?? '',
           routePath: config.routePath,

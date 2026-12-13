@@ -1371,6 +1371,59 @@ test('并行冲突检测：两人改同一文件会被标出', async () => {
   assert.match((await h.tool('team_summary').execute({}, h.exec('session-lead'))).text, /并行冲突/)
 })
 
+test('变更广播：提到该文件的成员会收到通知，且不去重发给自己', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false, outboxDebounceMs: 0 })
+  const d = await h.tool('team_dispatch').execute({
+    tasks: [
+      { target: 'backend', text: '改 pages/login.wxml 的登录页' },
+      { target: 'qa', text: '验收 pages/login.wxml 的用例' },
+    ],
+  }, h.exec('session-lead'))
+  const [idA] = d.results.map(item => item.taskId)
+  await h.tool('team_report').execute({
+    taskId: idA, state: 'done', summary: '改完', evidence: 'x', changed: ['pages/login.wxml'],
+  }, h.exec('session-a'))
+  await tick(20)
+  const notices = h.prompts.filter(message => message.content[0].text.includes('[变更通知]'))
+  assert.equal(notices.length, 1, '只通知受影响的另一位成员')
+  assert.equal(notices[0].sessionId, 'session-b')
+  assert.equal(h.prompts.filter(m => m.sessionId === 'session-a' && m.content[0].text.includes('[变更通知]')).length, 0)
+})
+
+test('等待你处理：成员 pendingInput 会出现在状态里', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  h.setStatus('session-a', { active: true, running: false, pendingInput: ['approval'] })
+  h.setStatus('session-b', { active: true, running: false, pendingInput: ['question'] })
+  const state = await h.callRoute('/session-team/state')
+  assert.equal(state.team.waitingCount, 2)
+  const a = state.team.members.find(member => member.sessionId === 'session-a')
+  assert.equal(a.waiting, 'approval')
+  const b = state.team.members.find(member => member.sessionId === 'session-b')
+  assert.equal(b.waiting, 'question')
+})
+
+test('模板：保存后可被派活引用', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const saved = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'set-template', name: '只改一个文件', text: '要求：只改一个文件；跑 npm test；汇报结论与证据。' },
+  })
+  assert.equal(saved.ok, true)
+  assert.deepEqual(saved.templates, ['只改一个文件'])
+
+  await h.tool('team_dispatch').execute({
+    tasks: [{ target: 'backend', text: '改登录页', template: '只改一个文件' }],
+  }, h.exec('session-lead'))
+  const text = h.prompts[0].content[0].text
+  assert.match(text, /只改一个文件；跑 npm test/)
+  assert.match(text, /改登录页/)
+
+  const removed = await h.callRoute('/session-team/action', {
+    method: 'POST', body: { kind: 'set-template', name: '只改一个文件', remove: true },
+  })
+  assert.deepEqual(removed.templates, [])
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {

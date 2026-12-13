@@ -236,7 +236,17 @@ window.__ModuleLoader__.load({
       dodTitle: '验收项',
       askQuestion: '提问',
       exportMd: '导出周报',
-      filterTasks: '筛选',
+      filterTasks: '筛选任务',
+      filterPlaceholder: '搜索任务 / 成员…',
+      allStates: '全部状态',
+      waitingNow: '等待你处理',
+      templatesTitle: '任务模板',
+      edit: '编辑',
+      templateName: '模板名',
+      templateText: '模板内容',
+      templateAdd: '保存模板',
+      templateDelete: '删除',
+      noTemplates: '还没有模板',
       taskStale: '待恢复',
       taskDone: '已完成',
       taskAwaiting: '待验收',
@@ -475,7 +485,17 @@ window.__ModuleLoader__.load({
       dodTitle: 'Definition of done',
       askQuestion: 'Ask',
       exportMd: 'Export report',
-      filterTasks: 'Filter',
+      filterTasks: 'Filter tasks',
+      filterPlaceholder: 'Search tasks or members…',
+      allStates: 'All states',
+      waitingNow: 'Waiting for you',
+      templatesTitle: 'Task templates',
+      edit: 'Edit',
+      templateName: 'Name',
+      templateText: 'Template text',
+      templateAdd: 'Save template',
+      templateDelete: 'Delete',
+      noTemplates: 'No templates yet',
       taskStale: 'Needs recovery',
       taskDone: 'Done',
       taskBlocked: 'Blocked',
@@ -732,6 +752,13 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-template-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;scrollbar-width:thin}
+.stm-template-row{padding:8px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-2)}
+.stm-template-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.stm-template-text{margin-top:4px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);white-space:pre-wrap;word-break:break-word}
+.stm-task-filter{display:flex;gap:8px;margin-top:8px;align-items:center}
+.stm-task-search{flex:1;height:30px}
+.stm-task-state{width:120px;height:30px}
 .stm-task-dod{margin-top:2px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);word-break:break-word}
 .stm-task-verify{margin-top:2px;font-size:11.5px;color:var(--dsw-alias-state-success-primary,#15803d);word-break:break-word}
 .stm-task-verify-bad{color:var(--dsw-alias-state-error-primary,#dc2626)}
@@ -740,6 +767,7 @@ window.__ModuleLoader__.load({
 .stm-task-urgency{margin-top:2px;font-size:11.5px;font-weight:600;color:var(--dsw-alias-state-error-primary,#dc2626)}
 .stm-task-urgency-correction{color:var(--dsw-alias-state-warn-primary,#b45309)}
 .stm-task-evidence{margin-top:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary);word-break:break-word}
+.stm-rail-waiting{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 16%,transparent);color:var(--dsw-alias-state-warn-primary,#b45309)}
 .stm-meta-conflict{color:var(--dsw-alias-state-error-primary,#dc2626);background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 12%,transparent)}
 .stm-meta-accept{color:var(--dsw-alias-state-warn-primary,#b45309);background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#f59e0b) 14%,transparent)}
 .stm-batch-head,.stm-batch-row{display:grid;grid-template-columns:1.4fr 1fr 90px;gap:8px;align-items:center}
@@ -1363,6 +1391,72 @@ window.__ModuleLoader__.load({
     }
 
     /** 批量编辑：一屏改所有成员的名称/角色/优先级，保存一次，通知可选。 */
+    /** 任务模板管理：存几条固定任务骨架，派活时用 template 引用。 */
+    function TemplateDialog({ state, onNotice, onClose }) {
+      const templates = state?.team?.templates ?? {}
+      const [name, setName] = useState('')
+      const [text, setText] = useState('')
+      const [busy, setBusy] = useState(false)
+      function save(remove) {
+        if (name.trim() === '') {
+          onNotice(t('failed') + ': ' + t('templateName'))
+          return
+        }
+        setBusy(true)
+        act(withTeam(state, { kind: 'set-template', name: name.trim(), text: remove ? '' : text, remove: remove === true })).then(result => {
+          setBusy(false)
+          if (result.ok === false) {
+            onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+            return
+          }
+          onNotice(t('saveDone'))
+          setName('')
+          setText('')
+        })
+      }
+      const entries = Object.entries(templates)
+      return h('div', { className: 'stm-modal-backdrop', onClick: onClose },
+        h('div', { className: 'stm-modal-card', onClick: event => event.stopPropagation() },
+          h('div', { className: 'stm-inline', style: { justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '10px' } },
+            h('div', null,
+              h('h2', { className: 'stm-dialog-title' }, t('templatesTitle')),
+              h('p', { className: 'stm-dialog-sub' }, '派活时用 template: "<名字>" 引用。')
+            ),
+            h('button', { className: 'stm-icon-btn', onClick: onClose, title: t('cancel') }, h(Icon, { name: 'close' }))
+          ),
+          entries.length === 0
+            ? h('div', { className: 'stm-empty' }, t('noTemplates'))
+            : h('div', { className: 'stm-template-list' },
+              entries.map(([key, value]) => h('div', { className: 'stm-template-row', key },
+                h('div', { className: 'stm-template-head' },
+                  h('strong', null, key),
+                  h(Button, {
+                    ghost: true,
+                    disabled: busy,
+                    onClick: () => { setName(key); setText(value) }
+                  }, t('edit'))
+                ),
+                h('div', { className: 'stm-template-text' }, value)
+              ))
+            ),
+          h('label', { className: 'stm-field-block', style: { marginTop: '12px' } }, t('templateName'),
+            h('input', { className: 'stm-input', value: name, onChange: event => setName(event.target.value) })
+          ),
+          h('label', { className: 'stm-field-block', style: { marginTop: '8px' } }, t('templateText'),
+            h('textarea', { className: 'stm-input stm-textarea', rows: 6, value: text, onChange: event => setText(event.target.value) })
+          ),
+          h('div', { className: 'stm-dialog-foot' },
+            h('span', null, ''),
+            h('div', { className: 'stm-dialog-foot-right' },
+              h(Button, { ghost: true, onClick: onClose }, t('cancel')),
+              h(Button, { primary: true, onClick: () => save(false), disabled: busy }, t('templateAdd')),
+              h(Button, { ghost: true, onClick: () => save(true), disabled: busy }, t('templateDelete'))
+            )
+          )
+        )
+      )
+    }
+
     /** 团队约定编辑器：目录、构建/测试命令、禁止改动。 */
     function ContextDialog({ state, onNotice, onClose }) {
       const [context, setContext] = useState(state?.team?.context ?? '')
@@ -2320,10 +2414,17 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('')
       const [tab, setTab] = useState('open')
       const [visible, setVisible] = useState(10)
+      const [query, setQuery] = useState('')
+      const [stateFilter, setStateFilter] = useState('')
       const [open, setOpen] = useCollapse('tasks', true)
       const all = state?.team?.tasks ?? []
       const openTasks = all.filter(task => ['queued', 'outbox', 'waiting', 'dispatched', 'paused', 'running', 'awaiting-acceptance', 'rejected'].includes(task.state))
-      const list = tab === 'open' ? openTasks : all
+      const base = tab === 'open' ? openTasks : all
+      const needle = query.trim().toLowerCase()
+      const list = base
+        .filter(task => stateFilter === '' || task.state === stateFilter)
+        .filter(task => needle === ''
+          || `${task.subject} ${task.summary ?? ''} ${task.name}`.toLowerCase().includes(needle))
       const total = Number(state?.team?.taskTotal ?? all.length)
       const ordered = list.slice().reverse()
       const shown = ordered.slice(0, visible)
@@ -2380,6 +2481,24 @@ window.__ModuleLoader__.load({
         }),
         open
           ? h('div', null,
+            h('div', { className: 'stm-task-filter' },
+              h('input', {
+                className: 'stm-input stm-task-search',
+                value: query,
+                placeholder: t('filterPlaceholder'),
+                onChange: event => { setQuery(event.target.value); setVisible(10) }
+              }),
+              h('select', {
+                className: 'stm-select stm-task-state',
+                value: stateFilter,
+                onChange: event => { setStateFilter(event.target.value); setVisible(10) }
+              },
+              h('option', { value: '', key: '' }, t('allStates')),
+              [['queued', t('taskQueued')], ['waiting', t('waitingFor')], ['dispatched', t('taskRunning')],
+                ['awaiting-acceptance', t('taskAwaiting')], ['blocked', t('taskBlocked')], ['accepted', t('taskDone')]]
+                .map(([value, label]) => h('option', { value, key: value }, label))
+              )
+            ),
             shown.length === 0
               ? h('div', { className: 'stm-empty' }, tab === 'open' ? t('noOpenTasks') : t('noTasks'))
               : h('div', { className: 'stm-scroll', style: { marginTop: '6px' } },
@@ -2956,6 +3075,11 @@ window.__ModuleLoader__.load({
             h('span', { className: `stm-dot stm-dot-${status.kind}` }),
             h('strong', null, member.name),
             member.lead ? h('span', { className: 'stm-rail-badge' }, t('lead')) : null,
+            member.waiting === 'approval'
+              ? h('span', { className: 'stm-rail-badge stm-rail-waiting', title: '等待你审批' }, '待审批')
+              : member.waiting === 'question'
+                ? h('span', { className: 'stm-rail-badge stm-rail-waiting', title: '等待你回答' }, '待回答')
+                : null,
             h('div', { className: 'stm-chat-meta' },
               meta.map(item => h('span', { key: item }, item)),
               live?.pendingInput !== undefined && live.pendingInput.length > 0
@@ -3194,6 +3318,7 @@ window.__ModuleLoader__.load({
       const [settingsId, setSettingsId] = useState('')
       const [batchOpen, setBatchOpen] = useState(false)
       const [contextOpen, setContextOpen] = useState(false)
+      const [templateOpen, setTemplateOpen] = useState(false)
       const [sideClosing, setSideClosing] = useState(false)
       const sideTimer = useRef(null)
       const team = state?.team
@@ -3320,6 +3445,9 @@ window.__ModuleLoader__.load({
               h('div', { className: 'stm-topbar-meta' },
                 h('span', { className: 'stm-meta-chip' }, `${t('members')} ${team.members.length}`),
                 h('span', { className: 'stm-meta-chip stm-meta-tasks' }, `${t('openTasks')} ${openTaskCount}`),
+                Number(team.waitingCount ?? 0) > 0
+                  ? h('span', { className: 'stm-meta-chip stm-meta-accept' }, `${t('waitingNow')} ${team.waitingCount}`)
+                  : null,
                 Array.isArray(team.conflicts) && team.conflicts.length > 0
                   ? h('span', { className: 'stm-meta-chip stm-meta-conflict', title: team.conflicts.map(pair => `${pair.names[0]} / ${pair.names[1]}: ${pair.paths.join(', ')}`).join('\n') },
                     `${t('conflicts')} ${team.conflicts.length}`)
@@ -3381,6 +3509,7 @@ window.__ModuleLoader__.load({
                     }
                   },
                   { label: t('context'), onClick: () => setContextOpen(true) },
+                  { label: t('templatesTitle'), onClick: () => setTemplateOpen(true) },
                   { label: t('batchEdit'), onClick: () => setBatchOpen(true) },
                   team.docOwner === ''
                     ? null
@@ -3479,6 +3608,9 @@ window.__ModuleLoader__.load({
             })(),
           contextOpen
             ? h(ContextDialog, { state, onNotice, onClose: () => setContextOpen(false) })
+            : null,
+          templateOpen
+            ? h(TemplateDialog, { state, onNotice, onClose: () => setTemplateOpen(false) })
             : null,
           batchOpen
             ? h(BatchEditMembers, { state, onNotice, onClose: () => setBatchOpen(false) })
