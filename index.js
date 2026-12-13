@@ -3146,6 +3146,7 @@ export async function apply(ctx, config) {
           docOwner: team.docOwner,
           context: team.context ?? '',
           routePath: config.routePath,
+          templates: team.templates ?? {},
           conflicts: conflictsOf(team),
           verifyCommand: team.verifyCommand ?? '',
           docPending: pendingDocTicketsOf(team).length,
