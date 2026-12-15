@@ -175,6 +175,16 @@ const cases = [
     await tick(30)
     expect(h.prompts.some(m => m.sessionId === 'session-b' && m.content[0].text.includes('改派我')), '改派后应发给新成员')
   }),
+  check('批量设置模型：只动勾选的成员', async () => {
+    const h = await harness({ ...TEAM, deliverOnIdle: false })
+    const r = await h.callRoute('/session-team/action', {
+      method: 'POST',
+      body: { kind: 'set-models', provider: 'p1', model: 'm2', reasoningEffort: 'high', sessionIds: ['session-a'] },
+    })
+    expect(r.ok === true && r.applied === 1, '应只应用 1 位')
+    expect(h.selections.get('session-a').model === 'm2', 'session-a 应换成 m2')
+    expect(h.selections.has('session-b') === false, '未勾选的 session-b 不应被改')
+  }),
 ]
 
 let failures = 0

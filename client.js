@@ -241,6 +241,13 @@ window.__ModuleLoader__.load({
       allStates: '全部状态',
       waitingNow: '等待你处理',
       templatesTitle: '任务模板',
+      bulkModels: '批量设置模型',
+      bulkModelsHint: '勾选要改的成员，再选模型与推理强度；没勾的不动。',
+      selectAll: '全选',
+      selectNone: '全不选',
+      effortLabel: '推理强度',
+      applyToChecked: '应用到已勾选（{n}）',
+      modelsApplied: '已更新 {n} 位成员的模型',
       edit: '编辑',
       templateName: '模板名',
       templateText: '模板内容',
@@ -490,6 +497,13 @@ window.__ModuleLoader__.load({
       allStates: 'All states',
       waitingNow: 'Waiting for you',
       templatesTitle: 'Task templates',
+      bulkModels: 'Bulk set models',
+      bulkModelsHint: 'Tick the members to change, then pick a model and reasoning effort; unticked members stay untouched.',
+      selectAll: 'Select all',
+      selectNone: 'Select none',
+      effortLabel: 'Reasoning effort',
+      applyToChecked: 'Apply to {n} selected',
+      modelsApplied: 'Updated models for {n} members',
       edit: 'Edit',
       templateName: 'Name',
       templateText: 'Template text',
@@ -752,6 +766,11 @@ window.__ModuleLoader__.load({
 .stm-dialog-title{margin:0;font-size:15px;font-weight:650;letter-spacing:-.01em;color:var(--dsw-alias-label-primary)}
 .stm-dialog-sub{margin:2px 0 0;font-size:11.5px;color:var(--dsw-alias-label-secondary)}
 .stm-modal-wide{width:760px}
+.stm-model-list{display:flex;flex-direction:column;gap:2px;max-height:300px;overflow-y:auto;scrollbar-width:thin;padding:2px}
+.stm-model-row{display:grid;grid-template-columns:18px 1fr auto;gap:8px;align-items:center;padding:6px 8px;border-radius:8px;cursor:pointer}
+.stm-model-row:hover{background:var(--dsw-alias-bg-layer-2)}
+.stm-model-name{font-size:12.5px;color:var(--dsw-alias-label-primary)}
+.stm-model-current{font-size:11px;color:var(--dsw-alias-label-secondary);text-align:right}
 .stm-template-list{display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;scrollbar-width:thin}
 .stm-template-row{padding:8px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-2)}
 .stm-template-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -1391,6 +1410,123 @@ window.__ModuleLoader__.load({
     }
 
     /** 批量编辑：一屏改所有成员的名称/角色/优先级，保存一次，通知可选。 */
+    /** 批量设置模型：勾选成员 → 选模型/推理强度 → 应用；未勾选的不动。 */
+    function BulkModelsDialog({ state, onNotice, onClose }) {
+      const members = state?.team?.members ?? []
+      const options = modelOptions(state?.models)
+      const [checked, setChecked] = useState(() => new Set(members.map(member => member.sessionId)))
+      const initial = options.find(option => option.key === (() => {
+        const first = members.find(member => member.model !== null && member.model !== undefined)
+        return first ? `${first.model.provider}\u0001${first.model.model}` : ''
+      })()) ?? options.find(option => option.key === `${state?.models?.default?.provider ?? ''}\u0001${state?.models?.default?.model ?? ''}`) ?? options[0] ?? null
+      const [modelKey, setModelKey] = useState(initial?.key ?? '')
+      const [effort, setEffort] = useState(initial?.defaultEffort ?? '')
+      const [busy, setBusy] = useState(false)
+      const selected = options.find(option => option.key === modelKey) ?? null
+      const efforts = selected?.efforts ?? []
+      const count = checked.size
+
+      function toggle(sessionId) {
+        setChecked(previous => {
+          const next = new Set(previous)
+          if (next.has(sessionId)) next.delete(sessionId)
+          else next.add(sessionId)
+          return next
+        })
+      }
+
+      function apply() {
+        if (busy || selected === null || count === 0) return
+        setBusy(true)
+        act(withTeam(state, {
+          kind: 'set-models',
+          provider: selected.provider,
+          model: selected.model,
+          reasoningEffort: effort,
+          sessionIds: [...checked],
+        })).then(result => {
+          setBusy(false)
+          if (result.ok === false) {
+            onNotice(`${t('failed')}: ${result.error?.message ?? result.error}`)
+            return
+          }
+          onNotice(t('modelsApplied', { n: result.applied ?? 0 }))
+          if ((result.failed ?? []).length > 0) {
+            onNotice(`${result.failed.map(item => `${item.name || item.sessionId}: ${item.error}`).join('; ')}`)
+          }
+          onClose()
+        })
+      }
+
+      function modelLabel(member) {
+        if (member.model === null || member.model === undefined) return t('docNone')
+        const found = options.find(option => option.provider === member.model.provider && option.model === member.model.model)
+        const effort = member.model.reasoningEffort ? ` · ${member.model.reasoningEffort}` : ''
+        return `${found ? `${found.providerName} · ${found.name}` : `${member.model.provider}/${member.model.model}`}${effort}`
+      }
+
+      return h('div', { className: 'stm-modal-backdrop', onClick: onClose },
+        h('div', { className: 'stm-modal-card', onClick: event => event.stopPropagation() },
+          h('div', { className: 'stm-inline', style: { justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '10px' } },
+            h('div', null,
+              h('h2', { className: 'stm-dialog-title' }, t('bulkModels')),
+              h('p', { className: 'stm-dialog-sub' }, t('bulkModelsHint'))
+            ),
+            h('button', { className: 'stm-icon-btn', onClick: onClose, title: t('cancel') }, h(Icon, { name: 'close' }))
+          ),
+          h('div', { className: 'stm-inline', style: { gap: '8px', marginBottom: '8px' } },
+            h(Button, { ghost: true, onClick: () => setChecked(new Set(members.map(member => member.sessionId))) }, t('selectAll')),
+            h(Button, { ghost: true, onClick: () => setChecked(new Set()) }, t('selectNone'))
+          ),
+          h('div', { className: 'stm-model-list' },
+            members.map(member => h('label', { className: 'stm-model-row', key: member.sessionId },
+              h('input', {
+                type: 'checkbox',
+                checked: checked.has(member.sessionId),
+                onChange: () => toggle(member.sessionId)
+              }),
+              h('span', { className: 'stm-model-name' }, member.name + (member.lead ? ` · ${t('lead')}` : '')),
+              h('span', { className: 'stm-model-current' }, modelLabel(member))
+            ))
+          ),
+          h('div', { className: 'stm-inline', style: { marginTop: '12px', gap: '10px', flexWrap: 'wrap' } },
+            h('label', { className: 'stm-field-block', style: { flex: '1', minWidth: '220px' } }, t('model'),
+              h('select', {
+                className: 'stm-select',
+                value: modelKey,
+                onChange: event => {
+                  const key = event.target.value
+                  setModelKey(key)
+                  const option = options.find(candidate => candidate.key === key) ?? null
+                  setEffort(option?.defaultEffort ?? '')
+                }
+              }, options.map(option => h('option', { value: option.key, key: option.key },
+                `${option.providerName} · ${option.name}`)))
+            ),
+            h('label', { className: 'stm-field-block', style: { width: '150px' } }, t('effortLabel'),
+              h('select', {
+                className: 'stm-select',
+                value: effort,
+                onChange: event => setEffort(event.target.value),
+                disabled: efforts.length === 0
+              },
+              h('option', { value: '', key: '' }, t('effortDefault')),
+              efforts.map(item => h('option', { value: item.id, key: item.id }, item.name))
+              )
+            )
+          ),
+          h('div', { className: 'stm-dialog-foot' },
+            h('span', { className: 'stm-compose-hint' }, `${count} / ${members.length}`),
+            h('div', { className: 'stm-dialog-foot-right' },
+              h(Button, { ghost: true, onClick: onClose }, t('cancel')),
+              h(Button, { primary: true, onClick: apply, disabled: busy || selected === null || count === 0 },
+                busy ? '…' : t('applyToChecked', { n: count }))
+            )
+          )
+        )
+      )
+    }
+
     /** 任务模板管理：存几条固定任务骨架，派活时用 template 引用。 */
     function TemplateDialog({ state, onNotice, onClose }) {
       const templates = state?.team?.templates ?? {}
@@ -3319,6 +3455,7 @@ window.__ModuleLoader__.load({
       const [batchOpen, setBatchOpen] = useState(false)
       const [contextOpen, setContextOpen] = useState(false)
       const [templateOpen, setTemplateOpen] = useState(false)
+      const [modelsOpen, setModelsOpen] = useState(false)
       const [sideClosing, setSideClosing] = useState(false)
       const sideTimer = useRef(null)
       const team = state?.team
@@ -3510,6 +3647,7 @@ window.__ModuleLoader__.load({
                   },
                   { label: t('context'), onClick: () => setContextOpen(true) },
                   { label: t('templatesTitle'), onClick: () => setTemplateOpen(true) },
+                  { label: t('bulkModels'), onClick: () => setModelsOpen(true) },
                   { label: t('batchEdit'), onClick: () => setBatchOpen(true) },
                   team.docOwner === ''
                     ? null
@@ -3611,6 +3749,9 @@ window.__ModuleLoader__.load({
             : null,
           templateOpen
             ? h(TemplateDialog, { state, onNotice, onClose: () => setTemplateOpen(false) })
+            : null,
+          modelsOpen
+            ? h(BulkModelsDialog, { state, onNotice, onClose: () => setModelsOpen(false) })
             : null,
           batchOpen
             ? h(BatchEditMembers, { state, onNotice, onClose: () => setBatchOpen(false) })

@@ -3795,6 +3795,33 @@ export async function apply(ctx, config) {
             )
             return { ok: true, selected }
           }
+          case 'set-models': {
+            const team = targetTeam(body)
+            const provider = String(body.provider ?? '').trim()
+            const model = String(body.model ?? '').trim()
+            if (provider === '' || model === '') throw new Error('provider / model 不能为空')
+            const ids = Array.isArray(body.sessionIds)
+              ? body.sessionIds.map(item => String(item))
+              : []
+            if (ids.length === 0) throw new Error('至少要勾选一位成员')
+            const effort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort : ''
+            const selected = []
+            const failed = []
+            for (const sessionId of ids) {
+              const member = team.members.find(candidate => candidate.sessionId === sessionId)
+              if (!member) {
+                failed.push({ sessionId, name: '', error: '该会话不在团队里' })
+                continue
+              }
+              try {
+                await selectMemberModel(member, provider, model, effort, idleSignal())
+                selected.push({ sessionId, name: member.name })
+              } catch (error) {
+                failed.push({ sessionId, name: member.name, error: error instanceof Error ? error.message : String(error) })
+              }
+            }
+            return { ok: true, applied: selected.length, selected, failed }
+          }
           case 'recover': {
             const team = targetTeam(body)
             const only = typeof body.sessionId === 'string' ? body.sessionId : ''

@@ -1450,6 +1450,35 @@ test('待验收任务不会把成员 WIP 堵死', async () => {
   assert.ok(h.prompts.some(m => m.content[0].text.includes('D')), '新任务应已投递')
 })
 
+test('批量设置模型：只改勾选的成员', async () => {
+  const h = await harness({ ...TEAM, deliverOnIdle: false })
+  const r = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: {
+      kind: 'set-models',
+      provider: 'p1', model: 'm2', reasoningEffort: 'high',
+      sessionIds: ['session-a', 'session-b'],
+    },
+  })
+  assert.equal(r.ok, true)
+  assert.equal(r.applied, 2)
+  assert.equal(h.selections.get('session-a').model, 'm2')
+  assert.equal(h.selections.get('session-b').reasoningEffort, 'high')
+  assert.equal(h.selections.has('session-lead'), false, '未勾选的成员不应被改动')
+
+  const state = await h.callRoute('/session-team/state')
+  const lead = state.team.members.find(member => member.sessionId === 'session-lead')
+  assert.equal(lead.model, null, 'Lead 模型未被改')
+
+  const partial = await h.callRoute('/session-team/action', {
+    method: 'POST',
+    body: { kind: 'set-models', provider: 'p1', model: 'm1', sessionIds: ['session-a', 'session-missing'] },
+  })
+  assert.equal(partial.applied, 1)
+  assert.equal(partial.failed.length, 1)
+  assert.match(partial.failed[0].error, /不在团队/)
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {

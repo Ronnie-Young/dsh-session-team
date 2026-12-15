@@ -1,5 +1,11 @@
 # Changelog
 
+## 未发布
+
+- **批量设置模型**：菜单「批量设置模型」勾选任意几位成员，统一改模型与推理强度；未勾选的不动。
+  新动作 `set-models`（`sessionIds + provider + model + reasoningEffort`），返回 `applied` 与逐条 `failed`。
+  测试 72 条、端到端 14 项全绿。
+
 ## 0.3.1 — 2026-12-14
 
 修复 0.3.0 引入的派活回归（表现为「出站排队」一直不下降、Lead 派不出任务）：
