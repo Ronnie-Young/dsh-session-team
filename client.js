@@ -1529,8 +1529,13 @@ window.__ModuleLoader__.load({
           h('div', { className: 'stm-inline', style: { marginTop: '12px', gap: '10px', flexWrap: 'wrap' } },
             h('label', { className: 'stm-field-block', style: { flex: '1', minWidth: '220px' } }, t('model'),
               options.length === 0
-                ? h('select', { className: 'stm-select', value: '', disabled: true },
-                  h('option', { value: '', key: '' }, '模型目录不可用（稍后重试）'))
+                ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                  h('select', { className: 'stm-select', value: '', disabled: true },
+                    h('option', { value: '', key: '' }, '模型目录不可用')),
+                  h('div', { className: 'stm-hint', style: { marginTop: '4px' } },
+                    (state?.models?.failures ?? []).length > 0
+                      ? `原因：${(state.models.failures ?? []).join('；')}`
+                      : '原因：Deployment 没有返回可用模型（检查 provider 鉴权/额度）。'))
                 : h('select', {
                   className: 'stm-select',
                   value: modelKey,
