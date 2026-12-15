@@ -1133,8 +1133,23 @@ window.__ModuleLoader__.load({
 
     /** 把 state.models 展平成下拉项。 */
     function modelOptions(models) {
+      // 兼容两种目录形状：面板快照的 providers[]，以及原始 modelCatalog 的 groups[]。
+      const providers = Array.isArray(models?.providers)
+        ? models.providers
+        : Array.isArray(models?.groups)
+          ? models.groups.map(group => ({
+            id: group.id,
+            name: group.name,
+            models: (group.models ?? []).map(model => ({
+              id: model.id,
+              name: model.name,
+              efforts: model.reasoning?.efforts ?? [],
+              defaultEffort: model.reasoning?.defaultEffort ?? ''
+            }))
+          }))
+          : []
       const rows = []
-      for (const provider of models?.providers ?? []) {
+      for (const provider of providers) {
         for (const model of provider.models ?? []) {
           rows.push({
             key: `${provider.id}\u0001${model.id}`,
@@ -1146,6 +1161,26 @@ window.__ModuleLoader__.load({
             defaultEffort: model.defaultEffort ?? ''
           })
         }
+      }
+      return rows
+    }
+
+    /** 目录不可用时，用成员当前模型兜底，至少不让下拉框空白。 */
+    function fallbackModelOptions(members) {
+      const rows = []
+      for (const member of members ?? []) {
+        if (member.model === null || member.model === undefined) continue
+        const key = `${member.model.provider}\u0001${member.model.model}`
+        if (rows.some(row => row.key === key)) continue
+        rows.push({
+          key,
+          provider: member.model.provider,
+          providerName: member.model.provider,
+          model: member.model.model,
+          name: member.model.model,
+          efforts: [],
+          defaultEffort: ''
+        })
       }
       return rows
     }
@@ -1413,7 +1448,8 @@ window.__ModuleLoader__.load({
     /** 批量设置模型：勾选成员 → 选模型/推理强度 → 应用；未勾选的不动。 */
     function BulkModelsDialog({ state, onNotice, onClose }) {
       const members = state?.team?.members ?? []
-      const options = modelOptions(state?.models)
+      let options = modelOptions(state?.models)
+      if (options.length === 0) options = fallbackModelOptions(members)
       // 默认不勾选：必须显式选择要改的成员，避免误改全队。
       const [checked, setChecked] = useState(() => new Set())
       const initial = options.find(option => option.key === (() => {
@@ -1492,17 +1528,20 @@ window.__ModuleLoader__.load({
           ),
           h('div', { className: 'stm-inline', style: { marginTop: '12px', gap: '10px', flexWrap: 'wrap' } },
             h('label', { className: 'stm-field-block', style: { flex: '1', minWidth: '220px' } }, t('model'),
-              h('select', {
-                className: 'stm-select',
-                value: modelKey,
-                onChange: event => {
-                  const key = event.target.value
-                  setModelKey(key)
-                  const option = options.find(candidate => candidate.key === key) ?? null
-                  setEffort(option?.defaultEffort ?? '')
-                }
-              }, options.map(option => h('option', { value: option.key, key: option.key },
-                `${option.providerName} · ${option.name}`)))
+              options.length === 0
+                ? h('select', { className: 'stm-select', value: '', disabled: true },
+                  h('option', { value: '', key: '' }, '模型目录不可用（稍后重试）'))
+                : h('select', {
+                  className: 'stm-select',
+                  value: modelKey,
+                  onChange: event => {
+                    const key = event.target.value
+                    setModelKey(key)
+                    const option = options.find(candidate => candidate.key === key) ?? null
+                    setEffort(option?.defaultEffort ?? '')
+                  }
+                }, options.map(option => h('option', { value: option.key, key: option.key },
+                  `${option.providerName} · ${option.name}`)))
             ),
             h('label', { className: 'stm-field-block', style: { width: '150px' } }, t('effortLabel'),
               h('select', {

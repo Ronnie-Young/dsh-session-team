@@ -3304,7 +3304,9 @@ export async function apply(ctx, config) {
         const teamsStarted = Date.now()
         const list = await teamSummaries(signal)
         const selected = teamById(teamId) ?? activeTeam()
-        const models = await modelSnapshot(probe === true)
+        let models = await modelSnapshot(probe === true)
+        // 目录读不到（provider 鉴权过期等）时强制再试一次，避免面板长期空目录。
+        if (models === null) models = await modelSnapshot(true)
         const team = selected === null ? null : await teamDetail(selected, signal)
         let workspaces = []
         try {
