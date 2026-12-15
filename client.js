@@ -1414,7 +1414,8 @@ window.__ModuleLoader__.load({
     function BulkModelsDialog({ state, onNotice, onClose }) {
       const members = state?.team?.members ?? []
       const options = modelOptions(state?.models)
-      const [checked, setChecked] = useState(() => new Set(members.map(member => member.sessionId)))
+      // 默认不勾选：必须显式选择要改的成员，避免误改全队。
+      const [checked, setChecked] = useState(() => new Set())
       const initial = options.find(option => option.key === (() => {
         const first = members.find(member => member.model !== null && member.model !== undefined)
         return first ? `${first.model.provider}\u0001${first.model.model}` : ''
