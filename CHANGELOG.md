@@ -1,6 +1,6 @@
 # Changelog
 
-## 未发布
+## 0.4.0 — 2026-12-15
 
 - **兼容新版 DSH 的模型目录**：目录从 `sessionController.modelCatalog()` 迁移到 `modelController.catalog()`，
   插件现在两个来源都试（新接口优先），修掉「模型下拉框只有一个兜底项、推理强度点不动」的问题；
