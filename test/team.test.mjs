@@ -1479,6 +1479,25 @@ test('批量设置模型：只改勾选的成员', async () => {
   assert.match(partial.failed[0].error, /不在团队/)
 })
 
+test('新版 DSH：目录从 modelController.catalog 读取', async () => {
+  const catalog = {
+    default: { provider: 'p1', model: 'm1' },
+    groups: [{
+      id: 'p2', name: 'Provider 2',
+      models: [{ id: 'm9', name: 'Model 9', reasoning: { efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' } }],
+    }],
+    failures: [],
+  }
+  const h = await harness(
+    { ...TEAM, deliverOnIdle: false },
+    { modelController: { async catalog() { return catalog } } },
+  )
+  // 旧方法不存在时仍能读到目录
+  const state = await h.callRoute('/session-team/state')
+  assert.deepEqual(state.models.providers.map(provider => provider.id), ['p2'])
+  assert.equal(state.models.providers[0].models[0].id, 'm9')
+})
+
 test('未知操作返回错误而不是抛出面板路由', async () => {
   const h = await harness(TEAM)
   const payload = await h.callRoute('/session-team/action', {

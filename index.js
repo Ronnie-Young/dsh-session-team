@@ -555,19 +555,32 @@ export async function apply(ctx, config) {
   let modelCatalogCache = { at: 0, value: null }
 
   /** 读取可路由的模型目录。 */
+  /**
+   * 读取部署的模型目录。
+   * 新版 DSH 把目录移到 `modelController.catalog()`；旧版在 `sessionController.modelCatalog()`，
+   * 两个都试，避免 DSH 升级后目录变空。
+   */
   async function modelCatalog(force) {
-    const controller = ctx.get('sessionController')
-    if (!controller || typeof controller.modelCatalog !== 'function') return null
     if (!force && modelCatalogCache.value !== null && Date.now() - modelCatalogCache.at < 60_000) {
       return modelCatalogCache.value
     }
-    try {
-      const value = await controller.modelCatalog()
-      modelCatalogCache = { at: Date.now(), value }
-      return value
-    } catch {
-      return null
+    const sessionController = ctx.get('sessionController')
+    const modelController = ctx.get('modelController')
+    const sources = [
+      typeof modelController?.catalog === 'function' ? () => modelController.catalog() : null,
+      typeof sessionController?.modelCatalog === 'function' ? () => sessionController.modelCatalog() : null,
+    ].filter(source => source !== null)
+    if (sources.length === 0) return null
+    for (const source of sources) {
+      try {
+        const value = await source()
+        if (value !== null && value !== undefined) {
+          modelCatalogCache = { at: Date.now(), value }
+          return value
+        }
+      } catch { /* 试下一个来源 */ }
     }
+    return null
   }
 
   /** 成员模型选择缓存。 */

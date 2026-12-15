@@ -2,6 +2,13 @@
 
 ## 未发布
 
+- **兼容新版 DSH 的模型目录**：目录从 `sessionController.modelCatalog()` 迁移到 `modelController.catalog()`，
+  插件现在两个来源都试（新接口优先），修掉「模型下拉框只有一个兜底项、推理强度点不动」的问题；
+- 目录为空时用成员现有模型兜底，并显示失败原因；
+- 批量设置模型默认不勾选任何成员。
+
+## 未发布
+
 - **批量设置模型**：菜单「批量设置模型」勾选任意几位成员，统一改模型与推理强度；未勾选的不动。
   新动作 `set-models`（`sessionIds + provider + model + reasoningEffort`），返回 `applied` 与逐条 `failed`。
   测试 72 条、端到端 14 项全绿。

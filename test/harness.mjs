@@ -209,6 +209,7 @@ export async function harness(configInput, options = {}) {
     get(name) {
       if (name === 'tools') return toolsService
       if (name === 'sessionController') return controller
+      if (name === 'modelController') return options.modelController ?? undefined
       if (name === 'configEditor') return exposeEditor ? editor : undefined
       if (name === 'webServer') return webServer
       if (name === 'agentPresets') return { async list() { return presetList } }
